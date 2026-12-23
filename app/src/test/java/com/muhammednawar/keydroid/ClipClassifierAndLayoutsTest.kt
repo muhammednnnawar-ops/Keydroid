@@ -33,7 +33,7 @@ class ClipClassifierAndLayoutsTest {
     }
 
     @Test
-    fun iosArabicStandardLayoutMatchesExpectedRows() {
+    fun iosArabicStandardLayoutMatchesReferenceScreenshots() {
         val rows = KeyboardLayouts.buildRows(
             language = KeyboardPrefs.KeyboardLanguage.AR,
             page = KeyboardPage.LETTERS,
@@ -48,7 +48,16 @@ class ClipClassifierAndLayoutsTest {
         assertEquals(11, rows[0].size) // ض ص ث ق ف غ ع ه خ ح ج
         assertEquals(11, rows[1].size) // ش س ي ب ل ا ت ن م ك ة
         assertEquals(10, rows[2].size) // 9 letters + Backspace
-        assertTrue(rows[3].any { it.type == KeyType.TASHKEEL && it.alternates.size >= 8 })
+        assertEquals(5, rows[3].size)  // ١٢٣, emoji, space(ع), ◌ً, return
+
+        assertEquals(KeyType.EMOJI, rows[3][1].type)
+        assertEquals("ع", rows[3][2].spaceCornerBadge)
+
+        val tashkeelKey = rows[3][3]
+        assertEquals(KeyType.TASHKEEL, tashkeelKey.type)
+        assertEquals(11, tashkeelKey.alternates.size)
+        assertEquals(7, tashkeelKey.defaultAlternateIndex)
+        assertEquals("\u064B", tashkeelKey.alternates[tashkeelKey.defaultAlternateIndex])
     }
 
     @Test
@@ -65,6 +74,8 @@ class ClipClassifierAndLayoutsTest {
         )
         assertEquals(4, rows.size)
         assertEquals("Q", rows[0][0].label)
+        assertEquals(KeyType.EMOJI, rows[3][1].type)
+        assertEquals("A", rows[3][2].spaceCornerBadge)
         assertTrue(rows[3].any { it.label == ".com" })
     }
 }

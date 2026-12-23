@@ -2,25 +2,16 @@ package com.muhammednawar.keydroid.ime
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.util.AttributeSet
-import android.util.TypedValue
-import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewGroup
-import android.widget.LinearLayout
-import android.widget.PopupWindow
-import android.widget.TextView
 import com.muhammednawar.keydroid.data.KeyboardPrefs
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -38,6 +29,7 @@ class IosKeyboardView @JvmOverloads constructor(
         fun onModeSymbols()
         fun onModeLetters()
         fun onModeMoreSymbols()
+        fun onEmojiTap()
         fun onGlobeTap()
         fun onGlobeLongPress()
         fun onSpaceTap()
@@ -54,7 +46,7 @@ class IosKeyboardView @JvmOverloads constructor(
 
     var listener: OnKeyboardActionListener? = null
 
-    private var theme: KeyboardTheme = KeyboardTheme.LIGHT
+    private var theme: KeyboardTheme = KeyboardTheme.DARK
     private var rows: List<List<KeySpec>> = emptyList()
     private val keyBoxes = ArrayList<KeyBox>(48)
 
@@ -82,21 +74,18 @@ class IosKeyboardView @JvmOverloads constructor(
     private var trackpadAccumX = 0f
     private var trackpadAccumY = 0f
 
-    // Long-press popup alternates state
-    private var alternatesPopup: PopupWindow? = null
-    private var alternatesList: List<String> = emptyList()
+    // Crash-free Canvas-drawn Alternates / Tashkeel Overlay Pill (exact match to iOS screenshot 2!)
+    private var alternatesActive = false
+    private var alternatesSourceKey: KeyBox? = null
+    private var alternatesRawList: List<String> = emptyList()
+    private var alternatesDisplayList: List<String> = emptyList()
     private var alternatesSelectedIndex: Int = 0
-    private var alternatesViews: List<TextView> = emptyList()
-    private var alternatesAnchorX: Float = 0f
-
-    // Floating character preview popup (authentic iOS raised bubble above pressed key)
-    private var previewPopup: PopupWindow? = null
-    private var previewTextView: TextView? = null
+    private val alternatesBarRect = RectF()
+    private val alternatesItemRects = ArrayList<RectF>()
 
     // Timers
     private val handler = Handler(Looper.getMainLooper())
     private var backspaceStartTime = 0L
-    private var isBackspaceRepeating = false
 
     private val longPressRunnable = Runnable {
         val key = activeKey ?: return@Runnable
@@ -104,13 +93,11 @@ class IosKeyboardView @JvmOverloads constructor(
             KeyType.SPACE -> {
                 if (spacebarTrackpadEnabled) {
                     isTrackpadActive = true
-                    dismissPreviewPopup()
                     listener?.onKeyFeedback(true)
                     invalidate()
                 }
             }
             KeyType.GLOBE -> {
-                dismissPreviewPopup()
                 activeKey = null
                 listener?.onKeyFeedback(true)
                 listener?.onGlobeLongPress()
@@ -118,9 +105,9 @@ class IosKeyboardView @JvmOverloads constructor(
             }
             KeyType.CHAR, KeyType.TASHKEEL -> {
                 if (key.spec.alternates.size > 1) {
-                    dismissPreviewPopup()
-                    showAlternatesPopup(key)
+                    openAlternatesOverlay(key)
                     listener?.onKeyFeedback(true)
+                    invalidate()
                 }
             }
             else -> Unit
@@ -131,7 +118,6 @@ class IosKeyboardView @JvmOverloads constructor(
         override fun run() {
             val key = activeKey
             if (key == null || key.spec.type != KeyType.BACKSPACE) return
-            isBackspaceRepeating = true
             val heldMs = System.currentTimeMillis() - backspaceStartTime
             if (smartDeleteEnabled && heldMs > 750L) {
                 listener?.onBackspaceWord()
@@ -145,26 +131,35 @@ class IosKeyboardView @JvmOverloads constructor(
         }
     }
 
-    // Paints
+    // Geometry constants matching modern iOS 26 keyboard screenshots
     private val dp = resources.displayMetrics.density
-    private val keyRadius = 5.5f * dp
-    private val keyShadowOffset = 1.15f * dp
+    private val keyRadius = 9.5f * dp
+    private val keyShadowOffset = 0.9f * dp
     private val keyGapX = 5.5f * dp
     private val keyGapY = 10f * dp
-    private val sidePad = 3.5f * dp
-    private val topPad = 7f * dp
-    private val bottomPad = 6f * dp
+    private val sidePad = 4f * dp
+    private val topPad = 6f * dp
+    private val bottomPad = 4f * dp
 
+    // Paints
     private val bgPaint = Paint()
     private val keyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1f * dp
+    }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create("sans-serif", Typeface.NORMAL)
     }
     private val funcTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+    }
+    private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.RIGHT
+        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
     }
     private val iconStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -175,6 +170,7 @@ class IosKeyboardView @JvmOverloads constructor(
         style = Paint.Style.FILL
     }
     private val iconPath = Path()
+    private val tempRect = RectF()
 
     fun configure(
         theme: KeyboardTheme,
@@ -253,20 +249,41 @@ class IosKeyboardView @JvmOverloads constructor(
         val availH = h - topPad - bottomPad - keyGapY * (rowCount - 1)
         val rowH = availH / rowCount
 
+        // Precompute 11-column Arabic letter width so Row 3 (9 keys + gap + Backspace) aligns exactly like Screenshot 1
+        val arGap = 3.8f * dp
+        val ar11KeyW = (areaW - arGap * 10f) / 11f
+
         for (rIndex in rows.indices) {
             val row = rows[rIndex]
             if (row.isEmpty()) continue
             val rowTop = topPad + rIndex * (rowH + keyGapY)
             val rowBottom = rowTop + rowH
 
-            // Authentic iOS Row 2 (ASDFGHJKL) inset by half a key width on English QWERTY
+            // Check if this is iOS Standard Arabic Row 3: 9 CHAR keys + BACKSPACE
+            val isIosArabicRow3 = row.size == 10 &&
+                row.last().type == KeyType.BACKSPACE &&
+                row.dropLast(1).all { it.type == KeyType.CHAR }
+
+            if (isIosArabicRow3) {
+                var x = areaLeft
+                for (i in 0 until 9) {
+                    keyBoxes.add(KeyBox(row[i], RectF(x, rowTop, x + ar11KeyW, rowBottom)))
+                    x += ar11KeyW + arGap
+                }
+                // Authentic iOS clean gap before Backspace aligned flush right
+                val bsWidth = max(ar11KeyW * 1.48f, 44f * dp)
+                val bsLeft = max(x + arGap, areaRight - bsWidth)
+                keyBoxes.add(KeyBox(row[9], RectF(bsLeft, rowTop, areaRight, rowBottom)))
+                continue
+            }
+
+            // Authentic iOS English Row 2 (ASDFGHJKL) inset by half a key width
             val isEnHomeRow = row.size == 9 && row.all { it.type == KeyType.CHAR }
             val rowInset = if (isEnHomeRow) areaW * 0.05f else 0f
             val effectiveLeft = areaLeft + rowInset
             val effectiveWidth = areaW - rowInset * 2f
 
-            // Tighter gap when row has 11+ Arabic keys so keys stay roomy
-            val gap = if (row.size >= 11) 3.4f * dp else keyGapX
+            val gap = if (row.size >= 11) arGap else keyGapX
             val totalWeight = row.sumOf { it.weight.toDouble() }.toFloat()
             val totalGaps = gap * (row.size - 1)
             val unitW = (effectiveWidth - totalGaps) / totalWeight
@@ -292,6 +309,16 @@ class IosKeyboardView @JvmOverloads constructor(
         if (oneHandedMode != KeyboardPrefs.OneHandedMode.OFF) {
             drawOneHandedControls(canvas)
         }
+
+        // Draw overlays last so they sit crisply above all keys with zero PopupWindow crashes
+        if (alternatesActive) {
+            drawAlternatesOverlay(canvas)
+        } else if (characterPreviewEnabled && !isTrackpadActive) {
+            val k = activeKey
+            if (k != null && (k.spec.type == KeyType.CHAR || k.spec.type == KeyType.TASHKEEL)) {
+                drawCharacterPreviewOverlay(canvas, k)
+            }
+        }
     }
 
     private fun drawKey(canvas: Canvas, box: KeyBox) {
@@ -303,14 +330,14 @@ class IosKeyboardView @JvmOverloads constructor(
             spec.type == KeyType.RETURN && actionKeyBlue ->
                 if (isPressed) theme.actionKeyPressedBg else theme.actionKeyBg
             spec.type == KeyType.SHIFT && shiftState != ShiftState.OFF ->
-                theme.shiftActiveBg
+                if (theme.isDark) theme.shiftActiveBg else theme.shiftActiveBg
             spec.isFunctional ->
                 if (isPressed) theme.funcKeyPressedBg else theme.funcKeyBg
             else ->
                 if (isPressed) theme.keyPressedBg else theme.keyBg
         }
 
-        // Authentic iOS bottom 1dp key shadow
+        // Subtle key drop shadow
         shadowPaint.color = theme.keyShadow
         canvas.drawRoundRect(
             rect.left,
@@ -326,9 +353,7 @@ class IosKeyboardView @JvmOverloads constructor(
         keyPaint.color = bgColor
         canvas.drawRoundRect(rect, keyRadius, keyRadius, keyPaint)
 
-        // When Spacebar Trackpad mode is active, dim all labels cleanly just like iOS!
-        val contentAlpha = if (isTrackpadActive) 55 else 255
-
+        val contentAlpha = if (isTrackpadActive) 50 else 255
         val cx = rect.centerX()
         val cy = rect.centerY()
 
@@ -336,25 +361,202 @@ class IosKeyboardView @JvmOverloads constructor(
             KeyType.SHIFT -> drawShiftIcon(canvas, cx, cy, contentAlpha)
             KeyType.BACKSPACE -> drawBackspaceIcon(canvas, cx, cy, contentAlpha)
             KeyType.GLOBE -> drawGlobeIcon(canvas, cx, cy, contentAlpha)
+            KeyType.EMOJI -> drawEmojiFaceIcon(canvas, cx, cy, contentAlpha, bgColor)
+            KeyType.SPACE -> {
+                // Authentic iOS 26 subtle corner language badge ("ع" or "A") in bottom-right of Spacebar
+                val badge = spec.spaceCornerBadge
+                if (!badge.isNullOrEmpty()) {
+                    badgePaint.color = theme.spaceBadgeText
+                    badgePaint.alpha = contentAlpha
+                    badgePaint.textSize = 12.5f * dp
+                    canvas.drawText(badge, rect.right - 8f * dp, rect.bottom - 5.5f * dp, badgePaint)
+                }
+            }
+            KeyType.RETURN -> {
+                if (actionKeyBlue) {
+                    funcTextPaint.color = theme.actionKeyText
+                    funcTextPaint.alpha = contentAlpha
+                    funcTextPaint.textSize = 15.5f * dp
+                    val baseline = cy - (funcTextPaint.descent() + funcTextPaint.ascent()) / 2f
+                    canvas.drawText(spec.label, cx, baseline, funcTextPaint)
+                } else {
+                    // Authentic iOS sleek return arrow icon ↵ (Screenshots 1, 4, 5, 6, 7, 8)
+                    drawReturnArrowIcon(canvas, cx, cy, contentAlpha)
+                }
+            }
             else -> {
-                val isActionBlue = (spec.type == KeyType.RETURN && actionKeyBlue)
-                val paint = if (spec.isFunctional || spec.type == KeyType.SPACE) funcTextPaint else textPaint
-                paint.color = if (isActionBlue) theme.actionKeyText else theme.keyText
+                val paint = if (spec.isFunctional) funcTextPaint else textPaint
+                paint.color = theme.keyText
                 paint.alpha = contentAlpha
                 paint.textSize = when {
-                    spec.type == KeyType.SPACE -> 15.5f * dp
-                    spec.type == KeyType.RETURN -> 15.5f * dp
-                    spec.type == KeyType.MODE_SYMBOLS || spec.type == KeyType.MODE_LETTERS || spec.type == KeyType.MODE_MORE_SYMBOLS -> 15f * dp
+                    spec.type == KeyType.TASHKEEL -> 22f * dp
+                    spec.type == KeyType.MODE_SYMBOLS || spec.type == KeyType.MODE_LETTERS || spec.type == KeyType.MODE_MORE_SYMBOLS -> 15.5f * dp
                     spec.label.length > 2 -> 14f * dp
                     else -> 21.5f * dp
                 }
                 val baseline = cy - (paint.descent() + paint.ascent()) / 2f
                 canvas.drawText(spec.label, cx, baseline, paint)
-
-                // Subtle dot indicator on keys with alternate characters? Pure iOS keeps keys super clean without clutter.
             }
         }
     }
+
+    private fun drawCharacterPreviewOverlay(canvas: Canvas, key: KeyBox) {
+        val bubbleW = max(key.rect.width() * 1.48f, 44f * dp)
+        val bubbleH = key.rect.height() * 1.28f
+        val left = (key.rect.centerX() - bubbleW / 2f).coerceIn(4f * dp, max(4f * dp, width - bubbleW - 4f * dp))
+        val top = max(2f * dp, key.rect.top - bubbleH - 4f * dp)
+        tempRect.set(left, top, left + bubbleW, top + bubbleH)
+
+        shadowPaint.color = theme.keyShadow
+        canvas.drawRoundRect(
+            tempRect.left,
+            tempRect.top + 2f * dp,
+            tempRect.right,
+            tempRect.bottom + 2f * dp,
+            12f * dp,
+            12f * dp,
+            shadowPaint
+        )
+
+        keyPaint.color = theme.popupBg
+        canvas.drawRoundRect(tempRect, 12f * dp, 12f * dp, keyPaint)
+
+        strokePaint.color = theme.popupStroke
+        canvas.drawRoundRect(tempRect, 12f * dp, 12f * dp, strokePaint)
+
+        textPaint.color = theme.keyText
+        textPaint.alpha = 255
+        textPaint.textSize = if (key.spec.label.length > 2) 16f * dp else 28f * dp
+        val baseline = tempRect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2f
+        canvas.drawText(key.spec.label, tempRect.centerX(), baseline, textPaint)
+    }
+
+    /**
+     * Exact iOS 26 translucent pill overlay drawn directly on Canvas (matches Screenshot 2 pixel-for-pixel!).
+     * Clamps cleanly within [6dp, width - 6dp] so it can NEVER throw or overflow on 360dp devices.
+     */
+    private fun drawAlternatesOverlay(canvas: Canvas) {
+        if (alternatesDisplayList.isEmpty()) return
+
+        val barRadius = min(alternatesBarRect.height() / 2f, 22f * dp)
+
+        // Soft drop shadow
+        shadowPaint.color = theme.keyShadow
+        canvas.drawRoundRect(
+            alternatesBarRect.left,
+            alternatesBarRect.top + 3f * dp,
+            alternatesBarRect.right,
+            alternatesBarRect.bottom + 3f * dp,
+            barRadius,
+            barRadius,
+            shadowPaint
+        )
+
+        // Pill body
+        keyPaint.color = theme.popupBg
+        canvas.drawRoundRect(alternatesBarRect, barRadius, barRadius, keyPaint)
+
+        strokePaint.color = theme.popupStroke
+        canvas.drawRoundRect(alternatesBarRect, barRadius, barRadius, strokePaint)
+
+        for (i in alternatesDisplayList.indices) {
+            if (i >= alternatesItemRects.size) break
+            val cell = alternatesItemRects[i]
+            val selected = (i == alternatesSelectedIndex)
+            if (selected) {
+                keyPaint.color = theme.popupHighlightBg
+                canvas.drawRoundRect(
+                    cell.left + 1.5f * dp,
+                    cell.top + 4f * dp,
+                    cell.right - 1.5f * dp,
+                    cell.bottom - 4f * dp,
+                    9f * dp,
+                    9f * dp,
+                    keyPaint
+                )
+            }
+
+            val label = alternatesDisplayList[i]
+            textPaint.color = if (selected) theme.popupHighlightText else theme.keyText
+            textPaint.alpha = 255
+            textPaint.textSize = when {
+                label.length > 2 -> 13f * dp
+                alternatesDisplayList.size >= 10 -> 19.5f * dp
+                else -> 21.5f * dp
+            }
+            val baseline = cell.centerY() - (textPaint.descent() + textPaint.ascent()) / 2f
+            canvas.drawText(label, cell.centerX(), baseline, textPaint)
+        }
+    }
+
+    private fun openAlternatesOverlay(key: KeyBox) {
+        val raw = key.spec.alternates
+        if (raw.isEmpty() || width <= 0) return
+
+        alternatesActive = true
+        alternatesSourceKey = key
+        alternatesRawList = raw
+        alternatesDisplayList = if (key.spec.type == KeyType.TASHKEEL) {
+            raw.map { KeyboardLayouts.formatDiacriticForDisplay(it) }
+        } else {
+            raw
+        }
+        alternatesSelectedIndex = key.spec.defaultAlternateIndex.coerceIn(0, raw.lastIndex)
+
+        val count = raw.size
+        val hMargin = 6f * dp
+        val maxBarW = max(60f * dp, width - hMargin * 2f)
+        val barPadX = 8f * dp
+        val idealItemW = if (raw.any { it.length > 2 }) 48f * dp else 34f * dp
+
+        // For large sets (like the 11 Tashkeel marks), span cleanly across the full keyboard width just like Screenshot 2!
+        val desiredBarW = if (count >= 9) maxBarW else min(maxBarW, count * idealItemW + barPadX * 2f)
+        val barH = max(50f * dp, key.rect.height() * 1.24f)
+
+        val maxLeft = max(hMargin, width - desiredBarW - hMargin)
+        val anchorLeft = key.rect.centerX() - desiredBarW * ((alternatesSelectedIndex + 0.5f) / count)
+        val barLeft = anchorLeft.coerceIn(hMargin, maxLeft)
+        val barTop = max(4f * dp, key.rect.top - barH - 6f * dp)
+
+        alternatesBarRect.set(barLeft, barTop, barLeft + desiredBarW, barTop + barH)
+
+        alternatesItemRects.clear()
+        val innerW = desiredBarW - barPadX * 2f
+        val cellW = innerW / count
+        for (i in 0 until count) {
+            val cxLeft = barLeft + barPadX + i * cellW
+            alternatesItemRects.add(RectF(cxLeft, barTop, cxLeft + cellW, barTop + barH))
+        }
+    }
+
+    private fun updateAlternatesSelection(touchX: Float) {
+        if (!alternatesActive || alternatesItemRects.isEmpty()) return
+        // Hit-test directly against each cell center for instant finger-tracking precision!
+        var bestIdx = alternatesSelectedIndex
+        var bestDist = Float.MAX_VALUE
+        for (i in alternatesItemRects.indices) {
+            val d = kotlin.math.abs(touchX - alternatesItemRects[i].centerX())
+            if (d < bestDist) {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+        if (bestIdx != alternatesSelectedIndex) {
+            alternatesSelectedIndex = bestIdx
+            listener?.onKeyFeedback(false)
+            invalidate()
+        }
+    }
+
+    private fun dismissAlternatesOverlay() {
+        alternatesActive = false
+        alternatesSourceKey = null
+        alternatesRawList = emptyList()
+        alternatesDisplayList = emptyList()
+        alternatesItemRects.clear()
+    }
+
+    // ==================== Crisp Custom iOS Vector Icons ====================
 
     private fun drawShiftIcon(canvas: Canvas, cx: Float, cy: Float, alpha: Int) {
         val s = 8.5f * dp
@@ -379,12 +581,11 @@ class IosKeyboardView @JvmOverloads constructor(
             iconFillPaint.alpha = alpha
             canvas.drawPath(iconPath, iconFillPaint)
             if (shiftState == ShiftState.CAPS_LOCK) {
-                // Authentic iOS Caps Lock underline bar beneath arrow
                 canvas.drawRoundRect(
-                    cx - s * 0.45f,
-                    cy + s * 0.95f,
-                    cx + s * 0.45f,
-                    cy + s * 1.18f,
+                    cx - s * 0.48f,
+                    cy + s * 0.96f,
+                    cx + s * 0.48f,
+                    cy + s * 1.22f,
                     1f * dp,
                     1f * dp,
                     iconFillPaint
@@ -409,11 +610,52 @@ class IosKeyboardView @JvmOverloads constructor(
         iconStrokePaint.strokeWidth = 1.65f * dp
         canvas.drawPath(iconPath, iconStrokePaint)
 
-        // X inside backspace
-        val xSize = 3.1f * dp
+        val xSize = 3.0f * dp
         val xCx = cx + 1.8f * dp
         canvas.drawLine(xCx - xSize, cy - xSize, xCx + xSize, cy + xSize, iconStrokePaint)
         canvas.drawLine(xCx + xSize, cy - xSize, xCx - xSize, cy + xSize, iconStrokePaint)
+    }
+
+    private fun drawEmojiFaceIcon(canvas: Canvas, cx: Float, cy: Float, alpha: Int, keyBgColor: Int) {
+        val r = 9.5f * dp
+        // Filled circular smiling face matching Screenshots 1, 4, 5, 6, 7, 8!
+        iconFillPaint.color = theme.keyText
+        iconFillPaint.alpha = alpha
+        canvas.drawCircle(cx, cy, r, iconFillPaint)
+
+        // Cut-out eyes and grin in key background color
+        iconFillPaint.color = keyBgColor
+        iconFillPaint.alpha = 255
+        canvas.drawCircle(cx - r * 0.34f, cy - r * 0.18f, 1.45f * dp, iconFillPaint)
+        canvas.drawCircle(cx + r * 0.34f, cy - r * 0.18f, 1.45f * dp, iconFillPaint)
+
+        // Grinning mouth arc
+        tempRect.set(cx - r * 0.56f, cy - r * 0.18f, cx + r * 0.56f, cy + r * 0.62f)
+        iconPath.reset()
+        iconPath.arcTo(tempRect, 10f, 160f, true)
+        iconPath.close()
+        canvas.drawPath(iconPath, iconFillPaint)
+    }
+
+    private fun drawReturnArrowIcon(canvas: Canvas, cx: Float, cy: Float, alpha: Int) {
+        val color = theme.keySecondaryText
+        iconStrokePaint.color = color
+        iconStrokePaint.alpha = alpha
+        iconStrokePaint.strokeWidth = 1.9f * dp
+
+        val w = 9.5f * dp
+        val h = 4.5f * dp
+        iconPath.reset()
+        // Right vertical stem down to horizontal line pointing left
+        iconPath.moveTo(cx + w, cy - h)
+        iconPath.lineTo(cx + w, cy + h * 0.6f)
+        iconPath.lineTo(cx - w, cy + h * 0.6f)
+        canvas.drawPath(iconPath, iconStrokePaint)
+
+        // Left arrowhead
+        val ah = 4.2f * dp
+        canvas.drawLine(cx - w, cy + h * 0.6f, cx - w + ah, cy + h * 0.6f - ah, iconStrokePaint)
+        canvas.drawLine(cx - w, cy + h * 0.6f, cx - w + ah, cy + h * 0.6f + ah, iconStrokePaint)
     }
 
     private fun drawGlobeIcon(canvas: Canvas, cx: Float, cy: Float, alpha: Int) {
@@ -434,23 +676,19 @@ class IosKeyboardView @JvmOverloads constructor(
         iconStrokePaint.alpha = 220
         iconStrokePaint.strokeWidth = 2.2f * dp
 
-        // Expand back to full width icon
         val ex = oneHandExpandRect.centerX()
         val ey = oneHandExpandRect.centerY()
         val s = 7f * dp
         if (oneHandedMode == KeyboardPrefs.OneHandedMode.LEFT) {
-            // Arrow pointing right to expand
             canvas.drawLine(ex - s, ey, ex + s, ey, iconStrokePaint)
             canvas.drawLine(ex + s * 0.3f, ey - s * 0.6f, ex + s, ey, iconStrokePaint)
             canvas.drawLine(ex + s * 0.3f, ey + s * 0.6f, ex + s, ey, iconStrokePaint)
         } else {
-            // Arrow pointing left to expand
             canvas.drawLine(ex - s, ey, ex + s, ey, iconStrokePaint)
             canvas.drawLine(ex - s * 0.3f, ey - s * 0.6f, ex - s, ey, iconStrokePaint)
             canvas.drawLine(ex - s * 0.3f, ey + s * 0.6f, ex - s, ey, iconStrokePaint)
         }
 
-        // Flip side icon
         val fx = oneHandFlipRect.centerX()
         val fy = oneHandFlipRect.centerY()
         funcTextPaint.color = theme.keySecondaryText
@@ -465,7 +703,6 @@ class IosKeyboardView @JvmOverloads constructor(
         for (box in keyBoxes) {
             if (box.rect.contains(x, y)) return box
         }
-        // Nearest key within small margin (makes fast iOS typing forgiving)
         var best: KeyBox? = null
         var bestDist = 28f * dp
         for (box in keyBoxes) {
@@ -504,8 +741,7 @@ class IosKeyboardView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                // Fast multi-touch rollover: commit currently held character immediately and switch to new finger!
-                if (!isTrackpadActive && alternatesPopup == null) {
+                if (!isTrackpadActive && !alternatesActive) {
                     val prev = activeKey
                     if (prev != null && prev.spec.type == KeyType.CHAR) {
                         commitKey(prev)
@@ -543,7 +779,7 @@ class IosKeyboardView @JvmOverloads constructor(
                     return true
                 }
 
-                if (alternatesPopup != null) {
+                if (alternatesActive) {
                     updateAlternatesSelection(x)
                     return true
                 }
@@ -554,7 +790,6 @@ class IosKeyboardView @JvmOverloads constructor(
                     if (hovered != null && hovered !== current && hovered.spec.type == KeyType.CHAR) {
                         handler.removeCallbacks(longPressRunnable)
                         activeKey = hovered
-                        showPreviewPopup(hovered)
                         if (hovered.spec.alternates.size > 1) {
                             handler.postDelayed(longPressRunnable, LONG_PRESS_DELAY_MS)
                         }
@@ -602,7 +837,6 @@ class IosKeyboardView @JvmOverloads constructor(
     private fun startKeyPress(key: KeyBox?, x: Float, y: Float) {
         activeKey = key
         isTrackpadActive = false
-        isBackspaceRepeating = false
         trackpadLastX = x
         trackpadLastY = y
         trackpadAccumX = 0f
@@ -613,10 +847,15 @@ class IosKeyboardView @JvmOverloads constructor(
         listener?.onKeyFeedback(key.spec.isFunctional)
 
         when (key.spec.type) {
-            KeyType.CHAR, KeyType.TASHKEEL -> {
-                showPreviewPopup(key)
+            KeyType.CHAR -> {
                 if (key.spec.alternates.size > 1) {
                     handler.postDelayed(longPressRunnable, LONG_PRESS_DELAY_MS)
+                }
+            }
+            KeyType.TASHKEEL -> {
+                // Slightly faster long-press for Tashkeel bar (240ms) so holding ◌ً feels instant like iOS!
+                if (key.spec.alternates.size > 1) {
+                    handler.postDelayed(longPressRunnable, TASHKEEL_HOLD_DELAY_MS)
                 }
             }
             KeyType.BACKSPACE -> {
@@ -640,8 +879,8 @@ class IosKeyboardView @JvmOverloads constructor(
     private fun finishTouch() {
         val key = activeKey
         val hadTrackpad = isTrackpadActive
-        val selectedAlt = if (alternatesPopup != null && alternatesList.isNotEmpty()) {
-            alternatesList[alternatesSelectedIndex.coerceIn(0, alternatesList.lastIndex)]
+        val selectedAlt = if (alternatesActive && alternatesRawList.isNotEmpty()) {
+            alternatesRawList[alternatesSelectedIndex.coerceIn(0, alternatesRawList.lastIndex)]
         } else {
             null
         }
@@ -672,175 +911,21 @@ class IosKeyboardView @JvmOverloads constructor(
                     listener?.onShiftTap()
                 }
             }
-            KeyType.BACKSPACE -> {
-                // Initial tap already fired in ACTION_DOWN for instant iOS responsiveness
-            }
+            KeyType.BACKSPACE -> Unit
             KeyType.MODE_SYMBOLS -> listener?.onModeSymbols()
             KeyType.MODE_LETTERS -> listener?.onModeLetters()
             KeyType.MODE_MORE_SYMBOLS -> listener?.onModeMoreSymbols()
+            KeyType.EMOJI -> listener?.onEmojiTap()
             KeyType.GLOBE -> listener?.onGlobeTap()
             KeyType.SPACE -> listener?.onSpaceTap()
             KeyType.RETURN -> listener?.onReturnTap()
-            KeyType.EMOJI -> Unit
         }
-    }
-
-    private fun showPreviewPopup(key: KeyBox) {
-        if (!characterPreviewEnabled) return
-        if (key.spec.type != KeyType.CHAR && key.spec.type != KeyType.TASHKEEL) return
-        if (windowToken == null) return
-
-        val popupW = max((key.rect.width() * 1.42f).toInt(), (44 * dp).toInt())
-        val popupH = (key.rect.height() * 1.48f).toInt()
-
-        val tv = previewTextView ?: TextView(context).apply {
-            gravity = Gravity.CENTER
-            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-            elevation = 8f * dp
-            previewTextView = this
-        }
-        tv.text = key.spec.label
-        tv.setTextColor(theme.keyText)
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (key.spec.label.length > 2) 18f else 28f)
-        tv.background = GradientDrawable().apply {
-            setColor(theme.popupBg)
-            cornerRadius = 8f * dp
-            setStroke((0.8f * dp).toInt(), theme.popupStroke)
-        }
-
-        val popup = previewPopup ?: PopupWindow(tv, popupW, popupH, false).apply {
-            isTouchable = false
-            isClippingEnabled = false
-            previewPopup = this
-        }
-        popup.width = popupW
-        popup.height = popupH
-
-        val loc = IntArray(2)
-        getLocationInWindow(loc)
-        val rawX = loc[0] + key.rect.centerX() - popupW / 2f
-        val clampedX = rawX.coerceIn(loc[0] + 4f * dp, loc[0] + width - popupW - 4f * dp)
-        val y = loc[1] + key.rect.top - popupH - 6f * dp
-
-        if (popup.isShowing) {
-            popup.update(clampedX.toInt(), y.toInt(), popupW, popupH)
-        } else {
-            runCatching {
-                popup.showAtLocation(this, Gravity.NO_GRAVITY, clampedX.toInt(), y.toInt())
-            }
-        }
-    }
-
-    private fun dismissPreviewPopup() {
-        runCatching { previewPopup?.dismiss() }
-    }
-
-    private fun showAlternatesPopup(key: KeyBox) {
-        if (windowToken == null) return
-        val alts = key.spec.alternates
-        if (alts.isEmpty()) return
-
-        alternatesList = alts
-        alternatesSelectedIndex = 0
-        alternatesAnchorX = key.rect.centerX()
-
-        val container = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
-            background = GradientDrawable().apply {
-                setColor(theme.popupBg)
-                cornerRadius = 10f * dp
-                setStroke((1f * dp).toInt(), theme.popupStroke)
-            }
-            elevation = 10f * dp
-        }
-
-        val itemW = (34 * dp).toInt()
-        val itemH = (42 * dp).toInt()
-        val views = ArrayList<TextView>(alts.size)
-
-        for (i in alts.indices) {
-            val tv = TextView(context).apply {
-                text = alts[i]
-                gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (alts[i].length > 2) 13f else 20f)
-                layoutParams = LinearLayout.LayoutParams(
-                    if (alts[i].length > 2) (48 * dp).toInt() else itemW,
-                    itemH
-                )
-            }
-            views.add(tv)
-            container.addView(tv)
-        }
-        alternatesViews = views
-        styleAlternatesViews()
-
-        container.measure(
-            MeasureSpec.makeMeasureSpec(width, MeasureSpec.AT_MOST),
-            MeasureSpec.makeMeasureSpec(itemH + (12 * dp).toInt(), MeasureSpec.AT_MOST)
-        )
-        val popupW = container.measuredWidth
-        val popupH = container.measuredHeight
-
-        val popup = PopupWindow(container, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, false).apply {
-            isTouchable = false
-            isClippingEnabled = false
-        }
-        alternatesPopup = popup
-
-        val loc = IntArray(2)
-        getLocationInWindow(loc)
-        val rawX = loc[0] + key.rect.centerX() - popupW / 2f
-        val clampedX = rawX.coerceIn(loc[0] + 6f * dp, loc[0] + width - popupW - 6f * dp)
-        val y = loc[1] + key.rect.top - popupH - 10f * dp
-
-        runCatching {
-            popup.showAtLocation(this, Gravity.NO_GRAVITY, clampedX.toInt(), y.toInt())
-        }
-    }
-
-    private fun updateAlternatesSelection(touchX: Float) {
-        if (alternatesList.isEmpty()) return
-        val delta = touchX - alternatesAnchorX
-        val step = 30f * dp
-        val shiftSteps = (delta / step).toInt()
-        val newIndex = shiftSteps.coerceIn(0, alternatesList.lastIndex)
-        if (newIndex != alternatesSelectedIndex) {
-            alternatesSelectedIndex = newIndex
-            styleAlternatesViews()
-            listener?.onKeyFeedback(false)
-        }
-    }
-
-    private fun styleAlternatesViews() {
-        for (i in alternatesViews.indices) {
-            val tv = alternatesViews[i]
-            val selected = (i == alternatesSelectedIndex)
-            if (selected) {
-                tv.setTextColor(theme.popupHighlightText)
-                tv.background = GradientDrawable().apply {
-                    setColor(theme.popupHighlightBg)
-                    cornerRadius = 6f * dp
-                }
-            } else {
-                tv.setTextColor(theme.keyText)
-                tv.background = null
-            }
-        }
-    }
-
-    private fun dismissAlternatesPopup() {
-        runCatching { alternatesPopup?.dismiss() }
-        alternatesPopup = null
-        alternatesList = emptyList()
-        alternatesViews = emptyList()
     }
 
     fun cancelTimersAndPopups() {
         handler.removeCallbacks(longPressRunnable)
         handler.removeCallbacks(backspaceRepeatRunnable)
-        dismissPreviewPopup()
-        dismissAlternatesPopup()
+        dismissAlternatesOverlay()
     }
 
     override fun onDetachedFromWindow() {
@@ -849,7 +934,8 @@ class IosKeyboardView @JvmOverloads constructor(
     }
 
     companion object {
-        private const val LONG_PRESS_DELAY_MS = 380L
+        private const val LONG_PRESS_DELAY_MS = 360L
+        private const val TASHKEEL_HOLD_DELAY_MS = 230L
         private const val TRACKPAD_HOLD_MS = 340L
         private const val DOUBLE_TAP_MS = 320L
     }

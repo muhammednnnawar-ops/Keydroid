@@ -130,7 +130,7 @@ class KeyboardPrefs(context: Context) {
         set(v) = sp.edit().putString(KEY_ACTIVE_LANG, v.id).apply()
 
     var arabicIndicDigits: Boolean
-        get() = sp.getBoolean(KEY_ARABIC_INDIC_DIGITS, false)
+        get() = sp.getBoolean(KEY_ARABIC_INDIC_DIGITS, true)
         set(v) = sp.edit().putBoolean(KEY_ARABIC_INDIC_DIGITS, v).apply()
 
     var arabicLayoutStyle: ArabicLayoutStyle
