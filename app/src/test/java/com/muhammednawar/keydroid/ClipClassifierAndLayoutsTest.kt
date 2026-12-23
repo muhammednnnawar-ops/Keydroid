@@ -122,4 +122,63 @@ class ClipClassifierAndLayoutsTest {
         )
         assertEquals("الخير", morning.center)
     }
+
+    @Test
+    fun appleStyleConservativeAutocorrectRejectionAndLearningWork() {
+        val engine = SuggestionEngine(db = null)
+
+        // Valid Egyptian inflections & slang must NOT be falsely auto-corrected
+        for (validSlang in listOf("هعمله", "شغالين", "كلامك", "ياخويا", "ازيكو")) {
+            val res = engine.suggest(
+                currentWord = validSlang,
+                previousWord = "",
+                language = KeyboardPrefs.KeyboardLanguage.AR,
+                enablePredictive = true,
+                enableAutoCorrect = true
+            )
+            assertTrue("Should not falsely autocorrect $validSlang", !res.centerIsAutoCorrect)
+        }
+
+        // Clear typo IS auto-corrected initially ("مكمن" -> "ممكن")
+        val typoRes = engine.suggest(
+            currentWord = "مكمن",
+            previousWord = "",
+            language = KeyboardPrefs.KeyboardLanguage.AR,
+            enablePredictive = true,
+            enableAutoCorrect = true
+        )
+        assertTrue(typoRes.centerIsAutoCorrect)
+        assertEquals("ممكن", typoRes.center)
+
+        // Rejecting the auto-correction immediately whitelists it so it is NEVER corrected again
+        engine.rejectAutoCorrectionAndLearn("مكمن", "", KeyboardPrefs.KeyboardLanguage.AR)
+        val afterReject = engine.suggest(
+            currentWord = "مكمن",
+            previousWord = "",
+            language = KeyboardPrefs.KeyboardLanguage.AR,
+            enablePredictive = true,
+            enableAutoCorrect = true
+        )
+        assertTrue(!afterReject.centerIsAutoCorrect)
+
+        // Personal learning immediately surfaces custom words on prefix AND next-word bigram
+        engine.recordInMemoryLearning("يا", "ياخويا", KeyboardPrefs.KeyboardLanguage.AR)
+        val prefixLearned = engine.suggest(
+            currentWord = "ياخ",
+            previousWord = "",
+            language = KeyboardPrefs.KeyboardLanguage.AR,
+            enablePredictive = true,
+            enableAutoCorrect = true
+        )
+        assertEquals("ياخويا", prefixLearned.center)
+
+        val nextLearned = engine.suggest(
+            currentWord = "",
+            previousWord = "يا",
+            language = KeyboardPrefs.KeyboardLanguage.AR,
+            enablePredictive = true,
+            enableAutoCorrect = true
+        )
+        assertEquals("ياخويا", nextLearned.center)
+    }
 }

@@ -445,21 +445,39 @@ class ClipDatabase private constructor(context: Context) :
     // ==================== PERSONAL WRITING LEARNING (UNIGRAMS + BIGRAMS) ====================
 
     @Synchronized
-    fun learnWord(word: String, lang: String) {
+    fun learnWord(word: String, lang: String, boost: Int = 1) {
         val clean = word.trim()
         if (clean.length < 2 || clean.length > 32) return
         val stored = if (lang == "en") clean.lowercase(Locale.US) else clean
         val norm = normalizeForLookup(stored, lang)
+        val delta = boost.coerceAtLeast(1)
         writableDatabase.execSQL(
             """
             INSERT INTO $TABLE_USER_WORDS ($COL_WORD, $COL_NORM_WORD, $COL_LANG, $COL_FREQ)
-            VALUES (?, ?, ?, 1)
+            VALUES (?, ?, ?, ?)
             ON CONFLICT($COL_WORD) DO UPDATE SET
                 $COL_NORM_WORD = excluded.$COL_NORM_WORD,
-                $COL_FREQ = $COL_FREQ + 1
+                $COL_FREQ = $COL_FREQ + ?
             """.trimIndent(),
-            arrayOf(stored, norm, lang)
+            arrayOf(stored, norm, lang, delta, delta)
         )
+    }
+
+    fun isWordKnownByUser(word: String, lang: String): Boolean {
+        val clean = word.trim()
+        if (clean.isEmpty()) return false
+        val stored = if (lang == "en") clean.lowercase(Locale.US) else clean
+        val norm = normalizeForLookup(stored, lang)
+        readableDatabase.query(
+            TABLE_USER_WORDS,
+            arrayOf(COL_WORD),
+            "$COL_LANG = ? AND ($COL_WORD = ? OR $COL_NORM_WORD = ?)",
+            arrayOf(lang, stored, norm),
+            null,
+            null,
+            null,
+            "1"
+        ).use { return it.moveToFirst() }
     }
 
     @Synchronized

@@ -693,6 +693,7 @@ class MainActivity : AppCompatActivity(), ClipboardCaptureManager.Listener {
                         .setPositiveButton("إعادة تعيين") { _, _ ->
                             lifecycleScope.launch(Dispatchers.IO) {
                                 db.resetLearnedWords()
+                                prefs.dictionaryResetAt = System.currentTimeMillis()
                                 withContext(Dispatchers.Main) { toast("تم مسح القاموس المتعلّم") }
                             }
                         }

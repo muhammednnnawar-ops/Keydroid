@@ -155,6 +155,10 @@ class KeyboardPrefs(context: Context) {
         get() = sp.getBoolean(KEY_QUICK_PASTE_BAR, true)
         set(v) = sp.edit().putBoolean(KEY_QUICK_PASTE_BAR, v).apply()
 
+    var dictionaryResetAt: Long
+        get() = sp.getLong(KEY_DICT_RESET_AT, 0L)
+        set(v) = sp.edit().putLong(KEY_DICT_RESET_AT, v).apply()
+
     // ==================== Recent Emojis ====================
 
     fun getRecentEmojis(): List<String> {
@@ -209,6 +213,7 @@ class KeyboardPrefs(context: Context) {
         private const val KEY_DEDUPLICATE = "deduplicate"
         private const val KEY_QUICK_PASTE_BAR = "quick_paste_bar"
         private const val KEY_RECENT_EMOJIS = "recent_emojis"
+        private const val KEY_DICT_RESET_AT = "dict_reset_at"
 
         private val DEFAULT_RECENT_EMOJIS = listOf(
             "😂", "❤️", "😍", "🔥", "👍", "😭", "🙏", "😊",

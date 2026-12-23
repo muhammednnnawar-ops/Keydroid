@@ -90,11 +90,26 @@ class KeydroidInputMethodService : InputMethodService(),
     private var actionKeyBlue: Boolean = false
     private var isPasswordField: Boolean = false
 
+    private data class PendingAutoCorrectUndo(
+        val originalWord: String,
+        val correctedWord: String,
+        val trailing: String,
+        val previousWord: String,
+        val language: KeyboardPrefs.KeyboardLanguage
+    )
+
     private var lastSpaceTapTime: Long = 0L
     private var currentSuggestion: SuggestionResult = SuggestionResult()
     private var hasUnreadClipBadge: Boolean = false
+    private var pendingUndo: PendingAutoCorrectUndo? = null
+    private var lastObservedDictResetAt: Long = 0L
 
-    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "dict_reset_at" && prefs.dictionaryResetAt != lastObservedDictResetAt) {
+            lastObservedDictResetAt = prefs.dictionaryResetAt
+            suggestionEngine.clearSessionCaches()
+            pendingUndo = null
+        }
         language = prefs.activeLanguage
         refreshThemeAndLayout()
     }
@@ -399,6 +414,7 @@ class KeydroidInputMethodService : InputMethodService(),
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         activePanel = ActivePanel.KEYBOARD
+        pendingUndo = null
         clipboardCapture.captureNow(fromListener = false)
 
         configureForEditorInfo(info)
@@ -409,6 +425,14 @@ class KeydroidInputMethodService : InputMethodService(),
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        // Learn final word before user tapped app's Send button without pressing Space
+        if (!isPasswordField) {
+            val (prevWord, curWord) = getWordContextBeforeCursor()
+            if (curWord.length >= 2) {
+                learnImmediateAndPersist(prevWord, curWord, language)
+            }
+        }
+        pendingUndo = null
         keyboardView?.cancelTimersAndPopups()
         super.onFinishInputView(finishingInput)
     }
@@ -691,6 +715,13 @@ class KeydroidInputMethodService : InputMethodService(),
         val ic = currentInputConnection ?: return
         var output = text
 
+        // Typing a new letter accepts any previous pending auto-correction
+        val accepted = pendingUndo
+        if (accepted != null && !(output.length == 1 && output[0] in ".?!,،؛؟")) {
+            learnImmediateAndPersist(accepted.previousWord, accepted.correctedWord, accepted.language)
+            pendingUndo = null
+        }
+
         if (prefs.smartPunctuation) {
             val before = ic.getTextBeforeCursor(2, 0)?.toString().orEmpty()
             if (output == "-" && before.endsWith("-")) {
@@ -707,9 +738,9 @@ class KeydroidInputMethodService : InputMethodService(),
 
         if (output.length == 1 && output[0] in ".?!,،؛؟" && !isPasswordField) {
             val (prevWord, curWord) = getWordContextBeforeCursor()
-            val committed = tryCommitReplacementOrAutocorrect() ?: curWord
-            if (committed.length >= 2) {
-                learnAsync(prevWord, committed, language)
+            val applied = tryCommitReplacementOrAutocorrect(curWord, prevWord, trailing = output)
+            if (applied == null && curWord.length >= 2) {
+                learnImmediateAndPersist(prevWord, curWord, language)
             }
         }
 
@@ -742,6 +773,25 @@ class KeydroidInputMethodService : InputMethodService(),
 
     override fun onBackspace() {
         val ic = currentInputConnection ?: return
+
+        // Apple iOS signature behavior:
+        // Pressing Backspace right after an auto-correction instantly REVERTS to the user's
+        // original word and permanently learns + whitelists it so it is never corrected again!
+        val undo = pendingUndo
+        if (undo != null) {
+            pendingUndo = null
+            val expected = undo.correctedWord + undo.trailing
+            val before = ic.getTextBeforeCursor(expected.length, 0)?.toString().orEmpty()
+            if (before == expected) {
+                ic.deleteSurroundingText(expected.length, 0)
+                ic.commitText(undo.originalWord, 1)
+                rejectAndPersist(undo.originalWord, undo.previousWord, undo.language)
+                updateAutoCapitalization()
+                updateSuggestions()
+                return
+            }
+        }
+
         val selected = ic.getSelectedText(0)
         if (!TextUtils.isEmpty(selected)) {
             ic.commitText("", 1)
@@ -758,6 +808,7 @@ class KeydroidInputMethodService : InputMethodService(),
     }
 
     override fun onBackspaceWord() {
+        pendingUndo = null
         val ic = currentInputConnection ?: return
         val before = ic.getTextBeforeCursor(40, 0)?.toString().orEmpty()
         if (before.isEmpty()) return
@@ -793,6 +844,7 @@ class KeydroidInputMethodService : InputMethodService(),
     }
 
     override fun onGlobeTap() {
+        pendingUndo = null
         language = if (language == KeyboardPrefs.KeyboardLanguage.EN) {
             KeyboardPrefs.KeyboardLanguage.AR
         } else {
@@ -817,6 +869,12 @@ class KeydroidInputMethodService : InputMethodService(),
         val ic = currentInputConnection ?: return
         val now = System.currentTimeMillis()
 
+        // Confirm any prior pending undo when hitting another space
+        pendingUndo?.let { prevUndo ->
+            learnImmediateAndPersist(prevUndo.previousWord, prevUndo.correctedWord, prevUndo.language)
+            pendingUndo = null
+        }
+
         if (prefs.periodShortcut && (now - lastSpaceTapTime) < 340L) {
             val before = ic.getTextBeforeCursor(3, 0)?.toString().orEmpty()
             if (before.endsWith(" ") && before.length >= 2 && before[before.length - 2].isLetterOrDigit()) {
@@ -832,9 +890,9 @@ class KeydroidInputMethodService : InputMethodService(),
 
         if (!isPasswordField) {
             val (prevWord, wordBefore) = getWordContextBeforeCursor()
-            val committed = tryCommitReplacementOrAutocorrect() ?: wordBefore
-            if (committed.length >= 2) {
-                learnAsync(prevWord, committed, language)
+            val applied = tryCommitReplacementOrAutocorrect(wordBefore, prevWord, trailing = " ")
+            if (applied == null && wordBefore.length >= 2) {
+                learnImmediateAndPersist(prevWord, wordBefore, language)
             }
         }
 
@@ -850,11 +908,12 @@ class KeydroidInputMethodService : InputMethodService(),
 
     override fun onReturnTap() {
         val ic = currentInputConnection ?: return
+        pendingUndo = null
         if (!isPasswordField) {
             val (prevWord, wordBefore) = getWordContextBeforeCursor()
-            val committed = tryCommitReplacementOrAutocorrect() ?: wordBefore
-            if (committed.length >= 2) {
-                learnAsync(prevWord, committed, language)
+            val applied = tryCommitReplacementOrAutocorrect(wordBefore, prevWord, trailing = "\n")
+            if (applied == null && wordBefore.length >= 2) {
+                learnImmediateAndPersist(prevWord, wordBefore, language)
             }
         }
         val handled = when (currentImeAction) {
@@ -873,6 +932,7 @@ class KeydroidInputMethodService : InputMethodService(),
     }
 
     override fun onTrackpadMove(dxSteps: Int, dySteps: Int) {
+        pendingUndo = null
         if (dxSteps > 0) {
             repeat(dxSteps) { sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_RIGHT) }
         } else if (dxSteps < 0) {
@@ -907,10 +967,28 @@ class KeydroidInputMethodService : InputMethodService(),
 
     // ==================== Helpers ====================
 
-    private fun learnAsync(prevWord: String, committedWord: String, lang: KeyboardPrefs.KeyboardLanguage) {
-        if (committedWord.contains(' ')) return
+    private fun learnImmediateAndPersist(
+        prevWord: String,
+        committedWord: String,
+        lang: KeyboardPrefs.KeyboardLanguage,
+        boost: Int = 1
+    ) {
+        if (committedWord.length < 2 || committedWord.contains(' ')) return
+        suggestionEngine.recordInMemoryLearning(prevWord, committedWord, lang, boost)
         learnExecutor.execute {
-            runCatching { suggestionEngine.learnTyping(prevWord, committedWord, lang) }
+            runCatching { suggestionEngine.persistLearning(prevWord, committedWord, lang, boost) }
+        }
+    }
+
+    private fun rejectAndPersist(
+        originalWord: String,
+        prevWord: String,
+        lang: KeyboardPrefs.KeyboardLanguage
+    ) {
+        if (originalWord.isEmpty() || originalWord.contains(' ')) return
+        suggestionEngine.rejectAutoCorrectionAndLearn(originalWord, prevWord, lang)
+        learnExecutor.execute {
+            runCatching { suggestionEngine.persistLearning(prevWord, originalWord, lang, boost = 5) }
         }
     }
 
@@ -937,15 +1015,19 @@ class KeydroidInputMethodService : InputMethodService(),
         openCompanionApp()
     }
 
-    private fun tryCommitReplacementOrAutocorrect(): String? {
+    private fun tryCommitReplacementOrAutocorrect(
+        word: String,
+        prevWord: String,
+        trailing: String
+    ): String? {
         val ic = currentInputConnection ?: return null
-        val word = getCurrentWordBeforeCursor()
         if (word.isEmpty()) return null
 
         val replacement = suggestionEngine.findTextReplacement(word)
         if (replacement != null) {
             ic.deleteSurroundingText(word.length, 0)
             ic.commitText(replacement, 1)
+            pendingUndo = PendingAutoCorrectUndo(word, replacement, trailing, prevWord, language)
             return replacement
         }
 
@@ -953,6 +1035,7 @@ class KeydroidInputMethodService : InputMethodService(),
             val fix = currentSuggestion.center!!
             ic.deleteSurroundingText(word.length, 0)
             ic.commitText(fix, 1)
+            pendingUndo = PendingAutoCorrectUndo(word, fix, trailing, prevWord, language)
             return fix
         }
         return null
@@ -960,23 +1043,31 @@ class KeydroidInputMethodService : InputMethodService(),
 
     private fun applySuggestionSlot(slotIndex: Int) {
         val ic = currentInputConnection ?: return
-        val slotText = when (slotIndex) {
+        val rawSlot = when (slotIndex) {
             0 -> slotLeft?.text?.toString()
             1 -> slotCenter?.text?.toString()
             2 -> slotRight?.text?.toString()
             else -> null
-        }?.removeSurrounding("\"")?.trim() ?: return
+        } ?: return
 
+        val isQuotedLiteral = slotIndex == 0 && rawSlot.startsWith("\"") && rawSlot.endsWith("\"")
+        val slotText = rawSlot.removeSurrounding("\"").trim()
         if (slotText.isEmpty()) return
 
         onKeyFeedback(false)
+        pendingUndo = null
         val (prevWord, currentWord) = getWordContextBeforeCursor()
         if (currentWord.isNotEmpty()) {
             ic.deleteSurroundingText(currentWord.length, 0)
         }
         ic.commitText("$slotText ", 1)
         if (!isPasswordField) {
-            learnAsync(prevWord, slotText, language)
+            if (isQuotedLiteral) {
+                // Tapping the quoted left slot ("word") explicitly teaches & whitelists your exact word!
+                rejectAndPersist(slotText, prevWord, language)
+            } else {
+                learnImmediateAndPersist(prevWord, slotText, language)
+            }
         }
         updateAutoCapitalization()
         updateSuggestions()

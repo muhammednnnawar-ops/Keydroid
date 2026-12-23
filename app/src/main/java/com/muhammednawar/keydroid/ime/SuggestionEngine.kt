@@ -3,6 +3,7 @@ package com.muhammednawar.keydroid.ime
 import com.muhammednawar.keydroid.data.ClipDatabase
 import com.muhammednawar.keydroid.data.KeyboardPrefs
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 data class SuggestionResult(
     val left: String? = null,
@@ -13,10 +14,19 @@ data class SuggestionResult(
 )
 
 /**
- * 100% offline/local QuickType suggestion, Egyptian Colloquial Arabic + English dictionary,
- * auto-correction, personal bigram learning, and iOS Text Replacement engine.
+ * 100% offline/local QuickType engine modeled after Apple's iOS Keyboard:
+ * - Instant in-memory + SQLite personal vocabulary and next-word (bigram) learning
+ * - Explicit rejection whitelist: rejecting an auto-correction via Backspace or tapping
+ *   the left quoted slot ("word") immediately learns & permanently protects that word
+ * - Conservative, high-confidence auto-correction (explicit typos + adjacent letter swaps only)
+ *   so valid Egyptian Arabic inflections & slang are never falsely overwritten
  */
 class SuggestionEngine(private val db: ClipDatabase?) {
+
+    // Instant in-memory caches so newly typed/rejected words take effect on the very next keystroke
+    private val sessionWords = ConcurrentHashMap<String, ConcurrentHashMap<String, Int>>()
+    private val sessionBigrams = ConcurrentHashMap<String, ConcurrentHashMap<String, Int>>()
+    private val rejectedOriginals = ConcurrentHashMap.newKeySet<String>()
 
     fun suggest(
         currentWord: String,
@@ -27,13 +37,12 @@ class SuggestionEngine(private val db: ClipDatabase?) {
     ): SuggestionResult {
         val word = currentWord.trim()
 
-        // When between words (user just hit Space), predict the NEXT word from personal bigrams + Egyptian/English pairs!
         if (word.isEmpty()) {
             if (!enablePredictive) return SuggestionResult()
             return suggestNextWord(previousWord, language)
         }
 
-        // 1. Check iOS Text Replacement shortcut first (highest priority, just like iOS!)
+        // 1. Check iOS Text Replacement shortcut first (highest priority!)
         val replacement = db?.findReplacementForShortcut(word)
         if (replacement != null) {
             return SuggestionResult(
@@ -50,30 +59,27 @@ class SuggestionEngine(private val db: ClipDatabase?) {
 
         val langCode = language.id
         val isAr = language == KeyboardPrefs.KeyboardLanguage.AR
-        val userMatches = db?.suggestUserWords(word, langCode, limit = 5).orEmpty()
-
         val isUpperStart = !isAr && word.firstOrNull()?.isUpperCase() == true
         val isAllCaps = !isAr && word.length > 1 && word.all { it.isUpperCase() }
         val normInput = ClipDatabase.normalizeForLookup(word, langCode)
 
         val candidates = LinkedHashSet<String>()
 
-        // Highest priority: user's own bigram prediction matching the typed prefix!
+        // Priority 1: User's own bigram prediction matching current prefix
         if (previousWord.isNotBlank()) {
-            val prevNextUser = db?.suggestNextUserWords(previousWord, langCode, limit = 6).orEmpty()
-            for (nxt in prevNextUser) {
+            for (nxt in getLearnedNextWords(previousWord, langCode, limit = 6)) {
                 if (ClipDatabase.normalizeForLookup(nxt, langCode).startsWith(normInput)) {
                     candidates.add(if (isAr) nxt else matchCase(nxt, isUpperStart, isAllCaps))
                 }
             }
         }
 
-        // Second priority: user's own learned vocabulary (adapts to your typing style!)
-        for (uWord in userMatches) {
+        // Priority 2: User's own learned vocabulary (instant in-memory + SQLite)
+        for (uWord in getLearnedPrefixWords(word, langCode, limit = 6)) {
             candidates.add(if (isAr) uWord else matchCase(uWord, isUpperStart, isAllCaps))
         }
 
-        // Third priority: rich Egyptian Arabic or English dictionary with smart Arabic normalization
+        // Priority 3: Rich Egyptian Arabic or English dictionary with smart Arabic normalization
         if (isAr) {
             for (entry in NORMALIZED_AR_DICT) {
                 if (entry.norm.startsWith(normInput)) {
@@ -90,28 +96,32 @@ class SuggestionEngine(private val db: ClipDatabase?) {
             }
         }
 
-        // Typo auto-correction (edit distance 1) when no exact match in dictionary
+        // Conservative Apple-style auto-correction:
+        // NEVER auto-correct any word the user has previously typed, kept, or rejected!
         var autoCorrection: String? = null
-        if (enableAutoCorrect && normInput.length >= 2) {
+        if (enableAutoCorrect && normInput.length >= 2 && !isWordProtectedByUser(word, langCode)) {
             if (isAr) {
-                val exact = NORMALIZED_AR_SET.contains(normInput)
-                if (!exact) {
-                    // Check exact colloquial/hamza fix first (e.g. "ازيك" -> "إزيك" only if user didn't learn it)
-                    val typoFix = findArabicTypo(normInput)
-                    if (typoFix != null && !userMatches.any { it == word }) {
-                        autoCorrection = typoFix
+                if (!NORMALIZED_AR_SET.contains(normInput)) {
+                    val fix = findConservativeArabicTypo(normInput)
+                    if (fix != null && fix != word) {
+                        autoCorrection = fix
                     }
                 }
-            } else if (normInput !in COMMON_EN_SET) {
-                val typoFix = findEnglishTypo(normInput)
-                if (typoFix != null) {
-                    autoCorrection = matchCase(typoFix, isUpperStart, isAllCaps)
+            } else {
+                if (normInput !in COMMON_EN_SET) {
+                    val fix = findConservativeEnglishTypo(normInput)
+                    if (fix != null) {
+                        val cased = matchCase(fix, isUpperStart, isAllCaps)
+                        if (cased != word) {
+                            autoCorrection = cased
+                        }
+                    }
                 }
             }
         }
 
         val list = candidates.filterNot { it == word }
-        return if (autoCorrection != null && autoCorrection != word) {
+        return if (autoCorrection != null) {
             SuggestionResult(
                 left = "\"$word\"",
                 center = autoCorrection,
@@ -136,8 +146,8 @@ class SuggestionEngine(private val db: ClipDatabase?) {
         val normPrev = ClipDatabase.normalizeForLookup(prev, langCode)
         val picks = LinkedHashSet<String>()
 
-        // 1. User's OWN learned next words (learns your Egyptian & English style!)
-        db?.suggestNextUserWords(prev, langCode, limit = 3)?.forEach { picks.add(it) }
+        // 1. User's OWN learned next words first (instant in-memory + SQLite!)
+        getLearnedNextWords(prev, langCode, limit = 3).forEach { picks.add(it) }
 
         // 2. Built-in Egyptian Colloquial Arabic & English next-word pairs
         val builtInMap = if (isAr) EGYPTIAN_AR_BIGRAMS else COMMON_EN_BIGRAMS
@@ -154,15 +164,126 @@ class SuggestionEngine(private val db: ClipDatabase?) {
 
     fun findTextReplacement(word: String): String? = db?.findReplacementForShortcut(word)
 
-    fun learnTyping(previousWord: String, committedWord: String, language: KeyboardPrefs.KeyboardLanguage) {
+    /**
+     * Instantly records the user's typed word + (previous -> word) bigram in memory
+     * and persists to SQLite so it is immediately available on the next keystroke.
+     */
+    fun recordInMemoryLearning(
+        previousWord: String,
+        committedWord: String,
+        language: KeyboardPrefs.KeyboardLanguage,
+        boost: Int = 1
+    ) {
         val clean = committedWord.trim()
-        if (clean.length < 2) return
+        if (clean.length < 2 || clean.length > 32 || clean.contains(' ')) return
         val langCode = language.id
-        db?.learnWord(clean, langCode)
+        val stored = if (langCode == "en") clean.lowercase(Locale.US) else clean
+        val wordMap = sessionWords.getOrPut(langCode) { ConcurrentHashMap() }
+        wordMap[stored] = (wordMap[stored] ?: 0) + boost.coerceAtLeast(1)
+
+        val prevNorm = ClipDatabase.normalizeForLookup(previousWord, langCode)
+        if (prevNorm.isNotEmpty()) {
+            val bgKey = "$langCode:$prevNorm"
+            val nextMap = sessionBigrams.getOrPut(bgKey) { ConcurrentHashMap() }
+            nextMap[stored] = (nextMap[stored] ?: 0) + 1
+        }
+    }
+
+    fun persistLearning(
+        previousWord: String,
+        committedWord: String,
+        language: KeyboardPrefs.KeyboardLanguage,
+        boost: Int = 1
+    ) {
+        val clean = committedWord.trim()
+        if (clean.length < 2 || clean.length > 32 || clean.contains(' ')) return
+        val langCode = language.id
+        db?.learnWord(clean, langCode, boost)
         val prevClean = previousWord.trim()
         if (prevClean.isNotEmpty()) {
             db?.learnBigram(prevClean, clean, langCode)
         }
+    }
+
+    /**
+     * Apple iOS rejection flow: called when the user rejects an auto-correction
+     * (either via immediate Backspace revert or by tapping the quoted left slot "word").
+     * Immediately whitelists & boosts the word in memory + SQLite so it is NEVER auto-corrected again.
+     */
+    fun rejectAutoCorrectionAndLearn(
+        originalWord: String,
+        previousWord: String,
+        language: KeyboardPrefs.KeyboardLanguage
+    ) {
+        val clean = originalWord.trim()
+        if (clean.isEmpty()) return
+        val langCode = language.id
+        val norm = ClipDatabase.normalizeForLookup(clean, langCode)
+        rejectedOriginals.add("$langCode:$norm")
+        recordInMemoryLearning(previousWord, clean, language, boost = 5)
+    }
+
+    fun isWordProtectedByUser(word: String, langCode: String): Boolean {
+        val clean = word.trim()
+        if (clean.isEmpty()) return false
+        val norm = ClipDatabase.normalizeForLookup(clean, langCode)
+        if (rejectedOriginals.contains("$langCode:$norm")) return true
+
+        val memMap = sessionWords[langCode]
+        if (memMap != null) {
+            val stored = if (langCode == "en") clean.lowercase(Locale.US) else clean
+            if (memMap.containsKey(stored)) return true
+            if (memMap.keys.any { ClipDatabase.normalizeForLookup(it, langCode) == norm }) return true
+        }
+
+        return db?.isWordKnownByUser(clean, langCode) == true
+    }
+
+    fun clearSessionCaches() {
+        sessionWords.clear()
+        sessionBigrams.clear()
+        rejectedOriginals.clear()
+    }
+
+    private fun getLearnedPrefixWords(prefix: String, langCode: String, limit: Int): List<String> {
+        val normPrefix = ClipDatabase.normalizeForLookup(prefix, langCode)
+        if (normPrefix.isEmpty()) return emptyList()
+
+        val merged = LinkedHashMap<String, Int>()
+        // In-memory words learned in this session (highest freshness!)
+        sessionWords[langCode]?.entries
+            ?.filter { ClipDatabase.normalizeForLookup(it.key, langCode).startsWith(normPrefix) }
+            ?.sortedByDescending { it.value }
+            ?.forEach { merged[it.key] = (merged[it.key] ?: 0) + it.value + 10 }
+
+        // Persisted SQLite words
+        db?.suggestUserWords(prefix, langCode, limit = limit)?.forEachIndexed { idx, w ->
+            merged[w] = (merged[w] ?: 0) + (limit - idx)
+        }
+
+        return merged.entries
+            .sortedByDescending { it.value }
+            .take(limit)
+            .map { it.key }
+    }
+
+    private fun getLearnedNextWords(previousWord: String, langCode: String, limit: Int): List<String> {
+        val prevNorm = ClipDatabase.normalizeForLookup(previousWord, langCode)
+        if (prevNorm.isEmpty()) return emptyList()
+
+        val merged = LinkedHashMap<String, Int>()
+        sessionBigrams["$langCode:$prevNorm"]?.entries
+            ?.sortedByDescending { it.value }
+            ?.forEach { merged[it.key] = (merged[it.key] ?: 0) + it.value + 10 }
+
+        db?.suggestNextUserWords(previousWord, langCode, limit = limit)?.forEachIndexed { idx, w ->
+            merged[w] = (merged[w] ?: 0) + (limit - idx)
+        }
+
+        return merged.entries
+            .sortedByDescending { it.value }
+            .take(limit)
+            .map { it.key }
     }
 
     private fun matchCase(word: String, upperStart: Boolean, allCaps: Boolean): String {
@@ -173,62 +294,55 @@ class SuggestionEngine(private val db: ClipDatabase?) {
         }
     }
 
-    private fun findEnglishTypo(input: String): String? {
+    /**
+     * Conservative English auto-correction:
+     * Only explicit common typos/contractions OR same-length adjacent character transposition (length >= 3).
+     */
+    private fun findConservativeEnglishTypo(input: String): String? {
         COMMON_EN_TYPOS[input]?.let { return it }
+        if (input.length < 3) return null
         for (candidate in COMMON_EN) {
-            if (kotlin.math.abs(candidate.length - input.length) > 1) continue
-            if (editDistanceAtMostOne(input, candidate)) return candidate
+            if (candidate.length == input.length && isSingleAdjacentTransposition(input, candidate)) {
+                return candidate
+            }
         }
         return null
     }
 
-    private fun findArabicTypo(normInput: String): String? {
-        if (normInput.length < 3) return null
+    /**
+     * Conservative Arabic/Egyptian auto-correction:
+     * Only explicit high-confidence typos OR same-length adjacent letter transposition (length >= 4).
+     * Never deletes or appends letters, so valid Egyptian prefixes/suffixes (هعمله، شغالين، كلامك، ازيكو)
+     * are NEVER falsely overwritten!
+     */
+    private fun findConservativeArabicTypo(normInput: String): String? {
+        COMMON_AR_TYPOS[normInput]?.let { return it }
+        if (normInput.length < 4) return null
         for (entry in NORMALIZED_AR_DICT) {
-            if (kotlin.math.abs(entry.norm.length - normInput.length) > 1) continue
-            if (editDistanceAtMostOne(normInput, entry.norm)) return entry.display
+            if (entry.norm.length == normInput.length && isSingleAdjacentTransposition(normInput, entry.norm)) {
+                return entry.display
+            }
         }
         return null
     }
 
-    private fun editDistanceAtMostOne(a: String, b: String): Boolean {
-        val la = a.length
-        val lb = b.length
-        if (kotlin.math.abs(la - lb) > 1) return false
-
-        if (la == lb) {
-            var diffs = 0
-            var firstDiff = -1
-            for (i in 0 until la) {
-                if (a[i] != b[i]) {
-                    diffs++
-                    if (diffs == 1) firstDiff = i
-                    else if (diffs == 2 && i == firstDiff + 1 && a[firstDiff] == b[i] && a[i] == b[firstDiff]) {
-                        continue
-                    } else if (diffs > 1) {
-                        return false
-                    }
-                }
-            }
-            return diffs == 1 || (diffs == 2 && a[firstDiff] == b[firstDiff + 1] && a[firstDiff + 1] == b[firstDiff])
-        }
-
-        val shorter = if (la < lb) a else b
-        val longer = if (la < lb) b else a
+    private fun isSingleAdjacentTransposition(a: String, b: String): Boolean {
+        if (a.length != b.length) return false
+        var firstDiff = -1
         var i = 0
-        var j = 0
-        var skipped = false
-        while (i < shorter.length && j < longer.length) {
-            if (shorter[i] == longer[j]) {
-                i++
-                j++
-            } else {
-                if (skipped) return false
-                skipped = true
-                j++
+        while (i < a.length) {
+            if (a[i] != b[i]) {
+                if (firstDiff != -1) return false
+                if (i + 1 >= a.length || a[i] != b[i + 1] || a[i + 1] != b[i]) {
+                    return false
+                }
+                firstDiff = i
+                i += 2
+                continue
             }
+            i++
         }
-        return true
+        return firstDiff != -1
     }
 
     private data class ArEntry(val display: String, val norm: String)
@@ -244,6 +358,28 @@ class SuggestionEngine(private val db: ClipDatabase?) {
             "havent" to "haven't", "couldnt" to "couldn't", "wouldnt" to "wouldn't",
             "shouldnt" to "shouldn't", "recieve" to "receive", "definately" to "definitely",
             "seperate" to "separate", "becuase" to "because", "freind" to "friend"
+        )
+
+        // Normalized keys for unambiguous common Arabic/Egyptian keyboard typos
+        private val COMMON_AR_TYPOS = mapOf(
+            "اللسام" to "السلام",
+            "السالم" to "السلام",
+            "عشلن" to "عشان",
+            "عشن" to "عشان",
+            "علشن" to "علشان",
+            "مكمن" to "ممكن",
+            "ممنك" to "ممكن",
+            "النهرده" to "النهارده",
+            "الحمدالله" to "الحمدلله",
+            "انشاءالله" to "إن شاء الله",
+            "تمان" to "تمام",
+            "شركا" to "شكراً",
+            "اكدي" to "أكيد",
+            "معلشي" to "معلش",
+            "دوقتي" to "دلوقتي",
+            "دلوقيت" to "دلوقتي",
+            "مفش" to "مفيش",
+            "حبييب" to "حبيبي"
         )
 
         private val COMMON_EN = listOf(
@@ -282,9 +418,6 @@ class SuggestionEngine(private val db: ClipDatabase?) {
             "i'm" to listOf("on", "here", "good")
         )
 
-        /**
-         * Rich everyday Egyptian Colloquial Arabic (عامية مصرية) + essential MSA vocabulary.
-         */
         private val COMMON_EGYPTIAN_AR = listOf(
             // التحيات والمجاملات المصرية
             "إزيك", "عامل", "إيه", "عاملة", "أخبارك", "الحمدلله", "الحمد", "لله", "تمام", "بخير",
@@ -338,9 +471,6 @@ class SuggestionEngine(private val db: ClipDatabase?) {
 
         private val NORMALIZED_AR_SET: Set<String> = NORMALIZED_AR_DICT.map { it.norm }.toHashSet()
 
-        /**
-         * Built-in Egyptian Arabic next-word predictions (keys are normalized Arabic).
-         */
         private val EGYPTIAN_AR_BIGRAMS: Map<String, List<String>> = mapOf(
             "السلام" to listOf("عليكم", "عليك"),
             "عليكم" to listOf("ورحمة", "يا", "إزيك"),
