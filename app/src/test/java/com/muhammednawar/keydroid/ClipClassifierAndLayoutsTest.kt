@@ -2,12 +2,14 @@ package com.muhammednawar.keydroid
 
 import com.muhammednawar.keydroid.data.ClipCategory
 import com.muhammednawar.keydroid.data.ClipClassifier
+import com.muhammednawar.keydroid.data.ClipDatabase
 import com.muhammednawar.keydroid.data.KeyboardPrefs
 import com.muhammednawar.keydroid.ime.FieldHint
 import com.muhammednawar.keydroid.ime.KeyboardLayouts
 import com.muhammednawar.keydroid.ime.KeyboardPage
 import com.muhammednawar.keydroid.ime.KeyType
 import com.muhammednawar.keydroid.ime.ShiftState
+import com.muhammednawar.keydroid.ime.SuggestionEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -33,7 +35,7 @@ class ClipClassifierAndLayoutsTest {
     }
 
     @Test
-    fun iosArabicStandardLayoutMatchesReferenceScreenshots() {
+    fun iosArabicStandardLayoutPlacesGlobeLeftOfSpacebar() {
         val rows = KeyboardLayouts.buildRows(
             language = KeyboardPrefs.KeyboardLanguage.AR,
             page = KeyboardPage.LETTERS,
@@ -48,12 +50,14 @@ class ClipClassifierAndLayoutsTest {
         assertEquals(11, rows[0].size) // ض ص ث ق ف غ ع ه خ ح ج
         assertEquals(11, rows[1].size) // ش س ي ب ل ا ت ن م ك ة
         assertEquals(10, rows[2].size) // 9 letters + Backspace
-        assertEquals(5, rows[3].size)  // ١٢٣, emoji, space(ع), ◌ً, return
+        assertEquals(6, rows[3].size)  // ١٢٣, emoji, globe, space(ع), ◌ً, return
 
         assertEquals(KeyType.EMOJI, rows[3][1].type)
-        assertEquals("ع", rows[3][2].spaceCornerBadge)
+        assertEquals(KeyType.GLOBE, rows[3][2].type)
+        assertEquals(KeyType.SPACE, rows[3][3].type)
+        assertEquals("ع", rows[3][3].spaceCornerBadge)
 
-        val tashkeelKey = rows[3][3]
+        val tashkeelKey = rows[3][4]
         assertEquals(KeyType.TASHKEEL, tashkeelKey.type)
         assertEquals(11, tashkeelKey.alternates.size)
         assertEquals(7, tashkeelKey.defaultAlternateIndex)
@@ -61,7 +65,7 @@ class ClipClassifierAndLayoutsTest {
     }
 
     @Test
-    fun iosEnglishShiftAndContextualKeysWork() {
+    fun iosEnglishPlacesGlobeLeftOfSpacebar() {
         val rows = KeyboardLayouts.buildRows(
             language = KeyboardPrefs.KeyboardLanguage.EN,
             page = KeyboardPage.LETTERS,
@@ -75,7 +79,47 @@ class ClipClassifierAndLayoutsTest {
         assertEquals(4, rows.size)
         assertEquals("Q", rows[0][0].label)
         assertEquals(KeyType.EMOJI, rows[3][1].type)
-        assertEquals("A", rows[3][2].spaceCornerBadge)
+        assertEquals(KeyType.GLOBE, rows[3][2].type)
+        assertEquals(KeyType.SPACE, rows[3][3].type)
+        assertEquals("A", rows[3][3].spaceCornerBadge)
         assertTrue(rows[3].any { it.label == ".com" })
+    }
+
+    @Test
+    fun egyptianArabicSuggestionsAndNextWordPredictionsWork() {
+        assertEquals("ازيك", ClipDatabase.normalizeArabic("إزيك"))
+        assertEquals("النهارده", ClipDatabase.normalizeArabic("النهاردة"))
+
+        val engine = SuggestionEngine(db = null)
+
+        // Prefix prediction with Egyptian Arabic normalization ("ازي" -> "إزيك")
+        val prefix = engine.suggest(
+            currentWord = "ازي",
+            previousWord = "",
+            language = KeyboardPrefs.KeyboardLanguage.AR,
+            enablePredictive = true,
+            enableAutoCorrect = true
+        )
+        assertTrue(prefix.center == "إزيك" || prefix.right == "إزيك")
+
+        // Next-word prediction after "عامل " -> "إيه"
+        val nextWord = engine.suggest(
+            currentWord = "",
+            previousWord = "عامل",
+            language = KeyboardPrefs.KeyboardLanguage.AR,
+            enablePredictive = true,
+            enableAutoCorrect = true
+        )
+        assertEquals("إيه", nextWord.center)
+
+        // Next-word prediction after "صباح " -> "الخير" / "الفل"
+        val morning = engine.suggest(
+            currentWord = "",
+            previousWord = "صباح",
+            language = KeyboardPrefs.KeyboardLanguage.AR,
+            enablePredictive = true,
+            enableAutoCorrect = true
+        )
+        assertEquals("الخير", morning.center)
     }
 }

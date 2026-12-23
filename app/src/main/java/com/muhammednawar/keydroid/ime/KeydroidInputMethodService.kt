@@ -29,6 +29,7 @@ import com.muhammednawar.keydroid.data.ClipDatabase
 import com.muhammednawar.keydroid.data.ClipboardCaptureManager
 import com.muhammednawar.keydroid.data.KeyboardPrefs
 import com.muhammednawar.keydroid.ui.MainActivity
+import java.util.concurrent.Executors
 
 class KeydroidInputMethodService : InputMethodService(),
     IosKeyboardView.OnKeyboardActionListener,
@@ -44,6 +45,8 @@ class KeydroidInputMethodService : InputMethodService(),
     private lateinit var db: ClipDatabase
     private lateinit var clipboardCapture: ClipboardCaptureManager
     private lateinit var suggestionEngine: SuggestionEngine
+
+    private val learnExecutor = Executors.newSingleThreadExecutor()
 
     private var audioManager: AudioManager? = null
     private var vibrator: Vibrator? = null
@@ -62,11 +65,14 @@ class KeydroidInputMethodService : InputMethodService(),
     private var quickPasteClose: TextView? = null
     private var panelContainer: FrameLayout? = null
 
-    // Authentic iPhone bottom dock bar (below Row 4): Globe | Clipboard | Mic/Settings
+    // Clean repositioned Bottom Dock Bar (2 balanced buttons, clear of center Home gesture bar):
+    // Left (inset): Clipboard pill/icon  |  Right (inset): Mic / Settings
     private var bottomDock: LinearLayout? = null
-    private var dockGlobe: ImageView? = null
+    private var dockClipboardPill: LinearLayout? = null
     private var dockClipboard: ImageView? = null
+    private var dockClipboardLabel: TextView? = null
     private var dockClipDot: View? = null
+    private var dockMicPill: LinearLayout? = null
     private var dockMic: ImageView? = null
 
     private var keyboardView: IosKeyboardView? = null
@@ -136,7 +142,6 @@ class KeydroidInputMethodService : InputMethodService(),
         }
         outerRoot = outer
 
-        // Rounded-top iOS 26 keyboard sheet container (exact match to Screenshots 1–8!)
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
@@ -193,7 +198,7 @@ class KeydroidInputMethodService : InputMethodService(),
         slotsRow.addView(d2)
         slotsRow.addView(sRight)
 
-        // Sleek iOS Quick-Paste Pill (appears only when user just copied something)
+        // Sleek iOS Quick-Paste Pill
         val qpRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -295,39 +300,22 @@ class KeydroidInputMethodService : InputMethodService(),
 
         sheet.addView(container, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        // ==================== Authentic iPhone Bottom Dock Bar (48dp) ====================
-        // Left: Globe 🌐 | Center: Cliproid Clipboard icon | Right: Mic / Settings
+        // ==================== Repositioned Bottom Dock Bar (44dp) ====================
+        // Now that Globe (🌐) is right next to Spacebar on Row 4, the 2 remaining bottom buttons
+        // sit cleanly on Left (Clipboard pill) and Right (Mic/Settings pill), well clear of the center home bar!
         val dock = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding((18 * dp).toInt(), (4 * dp).toInt(), (18 * dp).toInt(), (8 * dp).toInt())
+            setPadding((22 * dp).toInt(), (4 * dp).toInt(), (22 * dp).toInt(), (8 * dp).toInt())
         }
         bottomDock = dock
 
-        val globeIv = ImageView(this).apply {
-            setImageResource(R.drawable.ic_ios_globe)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding((6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt())
-            layoutParams = LinearLayout.LayoutParams((42 * dp).toInt(), (40 * dp).toInt())
-            setOnClickListener {
-                onKeyFeedback(true)
-                onGlobeTap()
-            }
-            setOnLongClickListener {
-                onKeyFeedback(true)
-                onGlobeLongPress()
-                true
-            }
-        }
-        dockGlobe = globeIv
-
-        val leftSpacer = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        }
-
-        // Center minimalist Clipboard button with unread dot
-        val clipWrap = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams((44 * dp).toInt(), (40 * dp).toInt())
+        // Left button: Cliproid Clipboard pill
+        val clipPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((12 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (32 * dp).toInt())
             setOnClickListener {
                 onKeyFeedback(true)
                 togglePanel(ActivePanel.CLIPBOARD)
@@ -338,37 +326,45 @@ class KeydroidInputMethodService : InputMethodService(),
                 true
             }
         }
+        dockClipboardPill = clipPill
+
         val clipIv = ImageView(this).apply {
             setImageResource(R.drawable.ic_ios_clipboard)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding((7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt(), (7 * dp).toInt())
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
+            layoutParams = LinearLayout.LayoutParams((18 * dp).toInt(), (18 * dp).toInt())
         }
         dockClipboard = clipIv
 
+        val clipLbl = TextView(this).apply {
+            text = "الحافظة"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding((6 * dp).toInt(), 0, 0, 0)
+        }
+        dockClipboardLabel = clipLbl
+
         val dot = View(this).apply {
             visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams((7 * dp).toInt(), (7 * dp).toInt(), Gravity.TOP or Gravity.END).apply {
-                topMargin = (5 * dp).toInt()
-                marginEnd = (6 * dp).toInt()
+            layoutParams = LinearLayout.LayoutParams((7 * dp).toInt(), (7 * dp).toInt()).apply {
+                marginStart = (6 * dp).toInt()
             }
         }
         dockClipDot = dot
-        clipWrap.addView(clipIv)
-        clipWrap.addView(dot)
 
-        val rightSpacer = View(this).apply {
+        clipPill.addView(clipIv)
+        clipPill.addView(clipLbl)
+        clipPill.addView(dot)
+
+        val centerSpacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
 
-        val micIv = ImageView(this).apply {
-            setImageResource(R.drawable.ic_ios_mic)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding((6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt(), (6 * dp).toInt())
-            layoutParams = LinearLayout.LayoutParams((42 * dp).toInt(), (40 * dp).toInt())
+        // Right button: Mic / Settings pill
+        val micPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding((14 * dp).toInt(), (5 * dp).toInt(), (14 * dp).toInt(), (5 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (32 * dp).toInt())
             setOnClickListener {
                 onKeyFeedback(true)
                 triggerVoiceOrSettings()
@@ -379,15 +375,21 @@ class KeydroidInputMethodService : InputMethodService(),
                 true
             }
         }
+        dockMicPill = micPill
+
+        val micIv = ImageView(this).apply {
+            setImageResource(R.drawable.ic_ios_mic)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            layoutParams = LinearLayout.LayoutParams((19 * dp).toInt(), (19 * dp).toInt())
+        }
         dockMic = micIv
+        micPill.addView(micIv)
 
-        dock.addView(globeIv)
-        dock.addView(leftSpacer)
-        dock.addView(clipWrap)
-        dock.addView(rightSpacer)
-        dock.addView(micIv)
+        dock.addView(clipPill)
+        dock.addView(centerSpacer)
+        dock.addView(micPill)
 
-        sheet.addView(dock, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (48 * dp).toInt()))
+        sheet.addView(dock, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (44 * dp).toInt()))
         outer.addView(sheet)
 
         refreshThemeAndLayout()
@@ -501,7 +503,6 @@ class KeydroidInputMethodService : InputMethodService(),
 
         outerRoot?.setBackgroundColor(theme.outerBg)
 
-        // Authentic iOS 26 rounded top corners (22dp top-left & top-right) with hairline border
         val r = 22f * dp
         sheetContainer?.background = GradientDrawable().apply {
             setColor(theme.keyboardBg)
@@ -512,8 +513,12 @@ class KeydroidInputMethodService : InputMethodService(),
         div1?.setBackgroundColor(theme.divider)
         div2?.setBackgroundColor(theme.divider)
 
-        dockGlobe?.setColorFilter(theme.keyText)
+        dockMicPill?.background = GradientDrawable().apply {
+            setColor(theme.funcKeyBg)
+            cornerRadius = 16f * dp
+        }
         dockMic?.setColorFilter(theme.keyText)
+        dockClipboardLabel?.text = if (isAr) "الحافظة" else "Clipboard"
         dockClipDot?.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(theme.accentBlue)
@@ -570,7 +575,6 @@ class KeydroidInputMethodService : InputMethodService(),
         activePanel = panel
         keyboardView?.cancelTimersAndPopups()
 
-        // Hide top QuickType strip when Emoji or Clipboard drawer is open so they fill the rounded sheet cleanly (Screenshot 3!)
         topBar?.visibility = if (panel == ActivePanel.KEYBOARD) View.VISIBLE else View.GONE
         keyboardView?.visibility = if (panel == ActivePanel.KEYBOARD) View.VISIBLE else View.GONE
         clipboardPanel?.visibility = if (panel == ActivePanel.CLIPBOARD) View.VISIBLE else View.GONE
@@ -587,16 +591,16 @@ class KeydroidInputMethodService : InputMethodService(),
 
     private fun updateTopBarDisplay() {
         val dp = resources.displayMetrics.density
+        val isClipOpen = (activePanel == ActivePanel.CLIPBOARD)
 
-        // Highlight bottom-center clipboard icon when drawer is open or show unread dot
-        dockClipboard?.setColorFilter(
-            if (activePanel == ActivePanel.CLIPBOARD) theme.accentBlue else theme.keyText
-        )
-        dockClipDot?.visibility = if (hasUnreadClipBadge && activePanel != ActivePanel.CLIPBOARD) {
-            View.VISIBLE
-        } else {
-            View.GONE
+        dockClipboardPill?.background = GradientDrawable().apply {
+            setColor(if (isClipOpen) theme.accentBlue else theme.funcKeyBg)
+            cornerRadius = 16f * dp
         }
+        val clipTint = if (isClipOpen) theme.actionKeyText else theme.keyText
+        dockClipboard?.setColorFilter(clipTint)
+        dockClipboardLabel?.setTextColor(clipTint)
+        dockClipDot?.visibility = if (hasUnreadClipBadge && !isClipOpen) View.VISIBLE else View.GONE
 
         val currentWord = getCurrentWordBeforeCursor()
         val showQuickPaste = prefs.showQuickPasteBar &&
@@ -626,9 +630,13 @@ class KeydroidInputMethodService : InputMethodService(),
     private fun renderSuggestionSlots() {
         val dp = resources.displayMetrics.density
         val currentWord = getCurrentWordBeforeCursor()
+        val hasPredictions = !currentSuggestion.left.isNullOrEmpty() ||
+            !currentSuggestion.center.isNullOrEmpty() ||
+            !currentSuggestion.right.isNullOrEmpty()
 
-        // Exact iOS default starter suggestions when field is empty on LETTERS page (Screenshots 1 & 6!)
+        // Show starter words only when truly empty (no current word AND no next-word prediction!)
         val showStarters = currentWord.isEmpty() &&
+            !hasPredictions &&
             page == KeyboardPage.LETTERS &&
             prefs.predictiveText &&
             !isPasswordField
@@ -698,7 +706,11 @@ class KeydroidInputMethodService : InputMethodService(),
         }
 
         if (output.length == 1 && output[0] in ".?!,،؛؟" && !isPasswordField) {
-            tryCommitReplacementOrAutocorrect()
+            val (prevWord, curWord) = getWordContextBeforeCursor()
+            val committed = tryCommitReplacementOrAutocorrect() ?: curWord
+            if (committed.length >= 2) {
+                learnAsync(prevWord, committed, language)
+            }
         }
 
         ic.commitText(output, 1)
@@ -819,10 +831,10 @@ class KeydroidInputMethodService : InputMethodService(),
         lastSpaceTapTime = now
 
         if (!isPasswordField) {
-            val wordBefore = getCurrentWordBeforeCursor()
-            val replaced = tryCommitReplacementOrAutocorrect()
-            if (!replaced && wordBefore.length >= 2) {
-                suggestionEngine.learnWord(wordBefore, language)
+            val (prevWord, wordBefore) = getWordContextBeforeCursor()
+            val committed = tryCommitReplacementOrAutocorrect() ?: wordBefore
+            if (committed.length >= 2) {
+                learnAsync(prevWord, committed, language)
             }
         }
 
@@ -839,7 +851,11 @@ class KeydroidInputMethodService : InputMethodService(),
     override fun onReturnTap() {
         val ic = currentInputConnection ?: return
         if (!isPasswordField) {
-            tryCommitReplacementOrAutocorrect()
+            val (prevWord, wordBefore) = getWordContextBeforeCursor()
+            val committed = tryCommitReplacementOrAutocorrect() ?: wordBefore
+            if (committed.length >= 2) {
+                learnAsync(prevWord, committed, language)
+            }
         }
         val handled = when (currentImeAction) {
             EditorInfo.IME_ACTION_SEARCH,
@@ -891,8 +907,14 @@ class KeydroidInputMethodService : InputMethodService(),
 
     // ==================== Helpers ====================
 
+    private fun learnAsync(prevWord: String, committedWord: String, lang: KeyboardPrefs.KeyboardLanguage) {
+        if (committedWord.contains(' ')) return
+        learnExecutor.execute {
+            runCatching { suggestionEngine.learnTyping(prevWord, committedWord, lang) }
+        }
+    }
+
     private fun triggerVoiceOrSettings() {
-        // Try switching to system Voice Input IME if enabled on the device; otherwise open Keydroid Settings
         val imm = getSystemService(InputMethodManager::class.java)
         if (imm != null) {
             for (imi in imm.enabledInputMethodList) {
@@ -915,24 +937,25 @@ class KeydroidInputMethodService : InputMethodService(),
         openCompanionApp()
     }
 
-    private fun tryCommitReplacementOrAutocorrect(): Boolean {
-        val ic = currentInputConnection ?: return false
+    private fun tryCommitReplacementOrAutocorrect(): String? {
+        val ic = currentInputConnection ?: return null
         val word = getCurrentWordBeforeCursor()
-        if (word.isEmpty()) return false
+        if (word.isEmpty()) return null
 
         val replacement = suggestionEngine.findTextReplacement(word)
         if (replacement != null) {
             ic.deleteSurroundingText(word.length, 0)
             ic.commitText(replacement, 1)
-            return true
+            return replacement
         }
 
         if (prefs.autoCorrection && currentSuggestion.centerIsAutoCorrect && !currentSuggestion.center.isNullOrEmpty()) {
+            val fix = currentSuggestion.center!!
             ic.deleteSurroundingText(word.length, 0)
-            ic.commitText(currentSuggestion.center, 1)
-            return true
+            ic.commitText(fix, 1)
+            return fix
         }
-        return false
+        return null
     }
 
     private fun applySuggestionSlot(slotIndex: Int) {
@@ -947,13 +970,13 @@ class KeydroidInputMethodService : InputMethodService(),
         if (slotText.isEmpty()) return
 
         onKeyFeedback(false)
-        val word = getCurrentWordBeforeCursor()
-        if (word.isNotEmpty()) {
-            ic.deleteSurroundingText(word.length, 0)
+        val (prevWord, currentWord) = getWordContextBeforeCursor()
+        if (currentWord.isNotEmpty()) {
+            ic.deleteSurroundingText(currentWord.length, 0)
         }
         ic.commitText("$slotText ", 1)
         if (!isPasswordField) {
-            suggestionEngine.learnWord(slotText, language)
+            learnAsync(prevWord, slotText, language)
         }
         updateAutoCapitalization()
         updateSuggestions()
@@ -986,14 +1009,49 @@ class KeydroidInputMethodService : InputMethodService(),
         }
     }
 
+    private fun isWordChar(c: Char): Boolean =
+        c.isLetterOrDigit() || c == '\'' || c == 'ـ' || (c in '\u064B'..'\u0655') || c == '\u0670'
+
     private fun getCurrentWordBeforeCursor(): String {
         val before = currentInputConnection?.getTextBeforeCursor(40, 0)?.toString().orEmpty()
         if (before.isEmpty()) return ""
         var i = before.length - 1
-        while (i >= 0 && (before[i].isLetterOrDigit() || before[i] == '\'' || before[i] == 'ـ')) {
-            i--
-        }
+        while (i >= 0 && isWordChar(before[i])) i--
         return before.substring(i + 1)
+    }
+
+    /**
+     * Returns Pair(previousWord, currentWord).
+     * - While typing "عامل اي" -> Pair("عامل", "اي")
+     * - Right after Space "عامل " -> Pair("عامل", "")
+     * - After newline/sentence punctuation -> Pair("", "")
+     */
+    private fun getWordContextBeforeCursor(): Pair<String, String> {
+        val before = currentInputConnection?.getTextBeforeCursor(64, 0)?.toString().orEmpty()
+        if (before.isEmpty()) return "" to ""
+
+        var endCur = before.length
+        var startCur = endCur
+        while (startCur > 0 && isWordChar(before[startCur - 1])) {
+            startCur--
+        }
+        val curWord = before.substring(startCur, endCur)
+
+        // Walk back over horizontal spaces only (do NOT cross newlines or sentence-ending punctuation)
+        var endPrev = startCur
+        while (endPrev > 0 && before[endPrev - 1] == ' ') {
+            endPrev--
+        }
+        if (endPrev == startCur && curWord.isNotEmpty()) {
+            // Character right before currentWord wasn't space (e.g. punctuation or start)
+            return "" to curWord
+        }
+        var startPrev = endPrev
+        while (startPrev > 0 && isWordChar(before[startPrev - 1])) {
+            startPrev--
+        }
+        val prevWord = before.substring(startPrev, endPrev)
+        return prevWord to curWord
     }
 
     private fun updateSuggestions() {
@@ -1002,9 +1060,10 @@ class KeydroidInputMethodService : InputMethodService(),
             updateTopBarDisplay()
             return
         }
-        val word = getCurrentWordBeforeCursor()
+        val (prevWord, currentWord) = getWordContextBeforeCursor()
         currentSuggestion = suggestionEngine.suggest(
-            currentWord = word,
+            currentWord = currentWord,
+            previousWord = prevWord,
             language = language,
             enablePredictive = prefs.predictiveText,
             enableAutoCorrect = prefs.autoCorrection

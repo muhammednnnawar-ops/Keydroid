@@ -9,6 +9,7 @@ captures/
 *.jks
 *.keystore
 *.p12
+!app/keydroid-dev.p12
 *.apk
 *.aab
 .DS_Store

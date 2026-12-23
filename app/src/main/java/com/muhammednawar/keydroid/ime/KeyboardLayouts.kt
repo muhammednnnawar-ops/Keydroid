@@ -269,11 +269,11 @@ object KeyboardLayouts {
     }
 
     /**
-     * Exact Row 4 matching all 8 reference screenshots:
-     * - Arabic Letters: [١٢٣] [☺] [       ع] [◌ً] [↵]
-     * - Arabic Symbols: [ابج] [☺] [       ع] [↵]
-     * - English Letters: [123] [☺] [       A] [↵]
-     * - English Symbols: [ABC] [☺] [       A] [↵]
+     * Row 4 with Language Switch (🌐) placed directly to the left of Spacebar:
+     * - Arabic Letters: [١٢٣] [☺] [🌐] [     ع] [◌ً] [↵]
+     * - Arabic Symbols: [ابج] [☺] [🌐] [       ع] [↵]
+     * - English Letters: [123] [☺] [🌐] [       A] [↵]
+     * - English Symbols: [ABC] [☺] [🌐] [       A] [↵]
      */
     private fun buildBottomRow(
         language: KeyboardPrefs.KeyboardLanguage,
@@ -288,13 +288,14 @@ object KeyboardLayouts {
 
         val modeKey = if (page == KeyboardPage.LETTERS) {
             val label = if (isAr && arabicIndicDigits) "١٢٣" else "123"
-            KeySpec(label = label, type = KeyType.MODE_SYMBOLS, weight = 1.25f)
+            KeySpec(label = label, type = KeyType.MODE_SYMBOLS, weight = 1.16f)
         } else {
             val label = if (isAr) "ابج" else "ABC"
-            KeySpec(label = label, type = KeyType.MODE_LETTERS, weight = 1.25f)
+            KeySpec(label = label, type = KeyType.MODE_LETTERS, weight = 1.16f)
         }
         row.add(modeKey)
-        row.add(KeySpec(label = "☺", type = KeyType.EMOJI, weight = 1.22f))
+        row.add(KeySpec(label = "☺", type = KeyType.EMOJI, weight = 1.05f))
+        row.add(KeySpec(label = "🌐", type = KeyType.GLOBE, weight = 1.05f))
 
         if (isAr && page == KeyboardPage.LETTERS) {
             row.add(
@@ -302,7 +303,7 @@ object KeyboardLayouts {
                     label = "",
                     output = " ",
                     type = KeyType.SPACE,
-                    weight = 3.95f,
+                    weight = 3.55f,
                     spaceCornerBadge = spaceBadge
                 )
             )
@@ -311,33 +312,33 @@ object KeyboardLayouts {
                     label = formatDiacriticForDisplay("\u064B"),
                     output = "\u064B",
                     type = KeyType.TASHKEEL,
-                    weight = 1.22f,
+                    weight = 1.10f,
                     alternates = ARABIC_TASHKEEL_OPTIONS,
                     defaultAlternateIndex = ARABIC_TASHKEEL_DEFAULT_INDEX,
                     isFunctional = false
                 )
             )
         } else if (!isAr && page == KeyboardPage.LETTERS && fieldHint == FieldHint.EMAIL) {
-            row.add(KeySpec(label = "", output = " ", type = KeyType.SPACE, weight = 3.25f, spaceCornerBadge = spaceBadge))
-            row.add(charKey("@", language, weight = 0.96f))
-            row.add(charKey(".", language, weight = 0.96f))
+            row.add(KeySpec(label = "", output = " ", type = KeyType.SPACE, weight = 2.85f, spaceCornerBadge = spaceBadge))
+            row.add(charKey("@", language, weight = 0.90f))
+            row.add(charKey(".", language, weight = 0.90f))
         } else if (!isAr && page == KeyboardPage.LETTERS && fieldHint == FieldHint.URL) {
-            row.add(KeySpec(label = "", output = " ", type = KeyType.SPACE, weight = 2.65f, spaceCornerBadge = spaceBadge))
-            row.add(charKey(".", language, weight = 0.96f))
-            row.add(KeySpec(label = ".com", output = ".com", type = KeyType.CHAR, weight = 1.56f, alternates = listOf(".com", ".net", ".org", ".io", ".eg")))
+            row.add(KeySpec(label = "", output = " ", type = KeyType.SPACE, weight = 2.35f, spaceCornerBadge = spaceBadge))
+            row.add(charKey(".", language, weight = 0.85f))
+            row.add(KeySpec(label = ".com", output = ".com", type = KeyType.CHAR, weight = 1.45f, alternates = listOf(".com", ".net", ".org", ".io", ".eg")))
         } else {
             row.add(
                 KeySpec(
                     label = "",
                     output = " ",
                     type = KeyType.SPACE,
-                    weight = 5.17f,
+                    weight = 4.65f,
                     spaceCornerBadge = spaceBadge
                 )
             )
         }
 
-        row.add(KeySpec(label = returnLabel, type = KeyType.RETURN, weight = 2.36f))
+        row.add(KeySpec(label = returnLabel, type = KeyType.RETURN, weight = 2.09f))
         return row
     }
 }
