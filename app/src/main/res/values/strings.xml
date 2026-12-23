@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Keydroid</string>
+    <string name="ime_name">Keydroid Keyboard</string>
+    <string name="subtype_en">English (Keydroid)</string>
+    <string name="subtype_ar">العربية (Keydroid)</string>
+    <string name="tab_clipboard">الحافظة</string>
+    <string name="tab_settings">الإعدادات</string>
+    <string name="tab_setup">التفعيل</string>
+    <string name="text_replacement_title">استبدال النص</string>
+    <string name="search_hint">ابحث في سجل الحافظة...</string>
+    <string name="empty_clips">لا توجد نسخ محفوظة بعد.\nفعّل كيبورد Keydroid وانسخ أي نص أو رابط ليتم حفظه وتصنيفه تلقائياً.</string>
+</resources>
