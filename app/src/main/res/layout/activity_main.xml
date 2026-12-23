@@ -463,7 +463,6 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:background="@color/ios_nav_bg"
-        app:itemActiveIndicatorEnabled="false"
         app:itemIconTint="@color/ios_nav_item_color"
         app:itemTextColor="@color/ios_nav_item_color"
         app:labelVisibilityMode="labeled"

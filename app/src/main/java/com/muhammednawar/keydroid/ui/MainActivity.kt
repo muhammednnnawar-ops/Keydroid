@@ -127,6 +127,7 @@ class MainActivity : AppCompatActivity(), ClipboardCaptureManager.Listener {
     // ==================== Bottom Navigation ====================
 
     private fun setupBottomNav() {
+        binding.bottomNav.isItemActiveIndicatorEnabled = false
         binding.bottomNav.setOnItemSelectedListener { item ->
             binding.tabClipboard.visibility = if (item.itemId == R.id.nav_clipboard) View.VISIBLE else View.GONE
             binding.tabSettings.visibility = if (item.itemId == R.id.nav_settings) View.VISIBLE else View.GONE
