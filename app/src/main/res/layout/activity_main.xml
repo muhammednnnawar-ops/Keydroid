@@ -73,6 +73,47 @@
                 app:tint="@color/ios_blue" />
         </LinearLayout>
 
+        <!-- In-App Update Available Banner (shown automatically when a newer build is live) -->
+        <LinearLayout
+            android:id="@+id/bannerUpdate"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="16dp"
+            android:layout_marginEnd="16dp"
+            android:layout_marginBottom="8dp"
+            android:background="@drawable/bg_ios_pill"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="14dp"
+            android:paddingTop="10dp"
+            android:paddingEnd="10dp"
+            android:paddingBottom="10dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvUpdateBanner"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="يتوفر تحديث جديد لـ Keydroid"
+                android:textColor="@color/ios_blue"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnUpdateNow"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginStart="8dp"
+                android:backgroundTint="@color/ios_blue"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="تحديث"
+                android:textColor="#FFFFFF"
+                android:textSize="12.5sp"
+                app:cornerRadius="8dp" />
+        </LinearLayout>
+
         <!-- Keyboard Status Banner -->
         <LinearLayout
             android:id="@+id/bannerImeStatus"
@@ -423,6 +464,54 @@
                     android:textSize="15sp" />
             </LinearLayout>
 
+            <!-- In-App Updates Card -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:background="@drawable/bg_ios_card"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="16dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/tvAppVersion"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="تحديثات التطبيق"
+                        android:textColor="@color/ios_text_primary"
+                        android:textSize="15.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tvUpdateStatus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="3dp"
+                        android:text="جاري التحقق من وجود تحديثات..."
+                        android:textColor="@color/ios_text_secondary"
+                        android:textSize="12.5sp" />
+                </LinearLayout>
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnCheckUpdate"
+                    android:layout_width="wrap_content"
+                    android:layout_height="38dp"
+                    android:layout_marginStart="8dp"
+                    android:backgroundTint="@color/ios_blue"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="فحص"
+                    android:textColor="#FFFFFF"
+                    app:cornerRadius="10dp" />
+            </LinearLayout>
+
             <!-- Privacy & Play Store Guarantee Card -->
             <LinearLayout
                 android:layout_width="match_parent"
@@ -435,7 +524,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="الخصوصية 100% أوفلاين"
+                    android:text="خصوصية تامة 100% محلياً"
                     android:textColor="@color/ios_green"
                     android:textSize="15.5sp"
                     android:textStyle="bold" />
@@ -445,7 +534,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:lineSpacingMultiplier="1.25"
-                    android:text="• لا يطلب التطبيق صلاحية الإنترنت نهائياً — مستحيل يخرج أي حرف أو نسخة من جهازك.\n• كل سجل الحافظة والقاموس الشخصي محفوظ محلياً فقط في SQLite وبدون نسخ احتياطي سحابي.\n• يتجاهل الباسوردات والنصوص الحساسة تلقائياً (IS_SENSITIVE).\n• متوافق بالكامل مع سياسات Google Play بدون Shizuku وبدون Accessibility."
+                    android:text="• كل ما تكتبه وكل سجل الحافظة والقاموس الشخصي محفوظ محلياً فقط في SQLite بدون نسخ سحابي.\n• يُستخدم الاتصال بالإنترنت فقط لفحص وجود إصدار أحدث للتطبيق — لا يتم إرسال أو مشاركة أي بيانات شخصية نهائياً.\n• يتجاهل الباسوردات والنصوص الحساسة تلقائياً (IS_SENSITIVE).\n• متوافق بالكامل مع سياسات Google Play بدون Shizuku وبدون Accessibility."
                     android:textColor="@color/ios_text_secondary"
                     android:textSize="13sp" />
             </LinearLayout>

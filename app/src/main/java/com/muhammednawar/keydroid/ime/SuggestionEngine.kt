@@ -14,16 +14,14 @@ data class SuggestionResult(
 )
 
 /**
- * 100% offline/local QuickType engine modeled after Apple's iOS Keyboard:
- * - Instant in-memory + SQLite personal vocabulary and next-word (bigram) learning
- * - Explicit rejection whitelist: rejecting an auto-correction via Backspace or tapping
- *   the left quoted slot ("word") immediately learns & permanently protects that word
- * - Conservative, high-confidence auto-correction (explicit typos + adjacent letter swaps only)
- *   so valid Egyptian Arabic inflections & slang are never falsely overwritten
+ * 100% offline/local QuickType engine tailored for Egyptian Colloquial Arabic + English:
+ * - Zero stubborn over-correction in Arabic (NO blind adjacent-letter swaps that ruin real words like عالم->عامل or علمت->عملت!)
+ * - Persistent SQLite + in-memory rejection whitelist (once rejected or retyped, NEVER auto-corrected again!)
+ * - Rich 700+ Egyptian Arabic + MSA vocabulary and 90+ Egyptian next-word bigram pairs
+ * - Instant personal vocabulary & bigram learning prioritized above built-in lists
  */
 class SuggestionEngine(private val db: ClipDatabase?) {
 
-    // Instant in-memory caches so newly typed/rejected words take effect on the very next keystroke
     private val sessionWords = ConcurrentHashMap<String, ConcurrentHashMap<String, Int>>()
     private val sessionBigrams = ConcurrentHashMap<String, ConcurrentHashMap<String, Int>>()
     private val rejectedOriginals = ConcurrentHashMap.newKeySet<String>()
@@ -42,7 +40,7 @@ class SuggestionEngine(private val db: ClipDatabase?) {
             return suggestNextWord(previousWord, language)
         }
 
-        // 1. Check iOS Text Replacement shortcut first (highest priority!)
+        // 1. User's explicit iOS Text Replacement shortcut always wins
         val replacement = db?.findReplacementForShortcut(word)
         if (replacement != null) {
             return SuggestionResult(
@@ -79,37 +77,53 @@ class SuggestionEngine(private val db: ClipDatabase?) {
             candidates.add(if (isAr) uWord else matchCase(uWord, isUpperStart, isAllCaps))
         }
 
-        // Priority 3: Rich Egyptian Arabic or English dictionary with smart Arabic normalization
+        // Priority 3: Built-in bigram next-word matching current prefix (makes Egyptian phrases flow fast!)
+        if (previousWord.isNotBlank()) {
+            val prevNorm = ClipDatabase.normalizeForLookup(previousWord, langCode)
+            val builtInMap = if (isAr) EGYPTIAN_AR_BIGRAMS else COMMON_EN_BIGRAMS
+            builtInMap[prevNorm]?.forEach { nxt ->
+                if (ClipDatabase.normalizeForLookup(nxt, langCode).startsWith(normInput)) {
+                    candidates.add(if (isAr) nxt else matchCase(nxt, isUpperStart, isAllCaps))
+                }
+            }
+        }
+
+        // Priority 4: Rich Egyptian Arabic or English dictionary
         if (isAr) {
+            // Exact normalized match with better spelling/hamza first (suggestion only, NOT forced!)
             for (entry in NORMALIZED_AR_DICT) {
-                if (entry.norm.startsWith(normInput)) {
+                if (entry.norm == normInput && entry.display != word) {
                     candidates.add(entry.display)
-                    if (candidates.size >= 6) break
+                }
+            }
+            for (entry in NORMALIZED_AR_DICT) {
+                if (entry.norm.startsWith(normInput) && entry.norm != normInput) {
+                    candidates.add(entry.display)
+                    if (candidates.size >= 8) break
                 }
             }
         } else {
             for (dictWord in COMMON_EN) {
                 if (dictWord.startsWith(normInput) && dictWord != normInput) {
                     candidates.add(matchCase(dictWord, isUpperStart, isAllCaps))
-                    if (candidates.size >= 6) break
+                    if (candidates.size >= 8) break
                 }
             }
         }
 
-        // Conservative Apple-style auto-correction:
-        // NEVER auto-correct any word the user has previously typed, kept, or rejected!
+        // Ultra-safe Apple-style auto-correction:
+        // NEVER auto-correct ANY word the user has previously typed, kept, or rejected!
+        // In Arabic: ONLY unambiguous explicit typos in COMMON_AR_TYPOS (ZERO blind letter-swaps!)
         var autoCorrection: String? = null
         if (enableAutoCorrect && normInput.length >= 2 && !isWordProtectedByUser(word, langCode)) {
             if (isAr) {
-                if (!NORMALIZED_AR_SET.contains(normInput)) {
-                    val fix = findConservativeArabicTypo(normInput)
-                    if (fix != null && fix != word) {
-                        autoCorrection = fix
-                    }
+                val fix = COMMON_AR_TYPOS[normInput]
+                if (fix != null && fix != word) {
+                    autoCorrection = fix
                 }
             } else {
                 if (normInput !in COMMON_EN_SET) {
-                    val fix = findConservativeEnglishTypo(normInput)
+                    val fix = COMMON_EN_TYPOS[normInput]
                     if (fix != null) {
                         val cased = matchCase(fix, isUpperStart, isAllCaps)
                         if (cased != word) {
@@ -164,10 +178,6 @@ class SuggestionEngine(private val db: ClipDatabase?) {
 
     fun findTextReplacement(word: String): String? = db?.findReplacementForShortcut(word)
 
-    /**
-     * Instantly records the user's typed word + (previous -> word) bigram in memory
-     * and persists to SQLite so it is immediately available on the next keystroke.
-     */
     fun recordInMemoryLearning(
         previousWord: String,
         committedWord: String,
@@ -205,11 +215,6 @@ class SuggestionEngine(private val db: ClipDatabase?) {
         }
     }
 
-    /**
-     * Apple iOS rejection flow: called when the user rejects an auto-correction
-     * (either via immediate Backspace revert or by tapping the quoted left slot "word").
-     * Immediately whitelists & boosts the word in memory + SQLite so it is NEVER auto-corrected again.
-     */
     fun rejectAutoCorrectionAndLearn(
         originalWord: String,
         previousWord: String,
@@ -221,6 +226,23 @@ class SuggestionEngine(private val db: ClipDatabase?) {
         val norm = ClipDatabase.normalizeForLookup(clean, langCode)
         rejectedOriginals.add("$langCode:$norm")
         recordInMemoryLearning(previousWord, clean, language, boost = 5)
+    }
+
+    fun persistRejection(
+        originalWord: String,
+        previousWord: String,
+        language: KeyboardPrefs.KeyboardLanguage
+    ) {
+        val clean = originalWord.trim()
+        if (clean.isEmpty()) return
+        val langCode = language.id
+        db?.markWordRejectedFromAutocorrect(clean, langCode)
+        if (clean.length >= 2 && !clean.contains(' ')) {
+            db?.learnWord(clean, langCode, boost = 5)
+            if (previousWord.isNotBlank()) {
+                db?.learnBigram(previousWord, clean, langCode)
+            }
+        }
     }
 
     fun isWordProtectedByUser(word: String, langCode: String): Boolean {
@@ -250,13 +272,11 @@ class SuggestionEngine(private val db: ClipDatabase?) {
         if (normPrefix.isEmpty()) return emptyList()
 
         val merged = LinkedHashMap<String, Int>()
-        // In-memory words learned in this session (highest freshness!)
         sessionWords[langCode]?.entries
             ?.filter { ClipDatabase.normalizeForLookup(it.key, langCode).startsWith(normPrefix) }
             ?.sortedByDescending { it.value }
             ?.forEach { merged[it.key] = (merged[it.key] ?: 0) + it.value + 10 }
 
-        // Persisted SQLite words
         db?.suggestUserWords(prefix, langCode, limit = limit)?.forEachIndexed { idx, w ->
             merged[w] = (merged[w] ?: 0) + (limit - idx)
         }
@@ -294,60 +314,10 @@ class SuggestionEngine(private val db: ClipDatabase?) {
         }
     }
 
-    /**
-     * Conservative English auto-correction:
-     * Only explicit common typos/contractions OR same-length adjacent character transposition (length >= 3).
-     */
-    private fun findConservativeEnglishTypo(input: String): String? {
-        COMMON_EN_TYPOS[input]?.let { return it }
-        if (input.length < 3) return null
-        for (candidate in COMMON_EN) {
-            if (candidate.length == input.length && isSingleAdjacentTransposition(input, candidate)) {
-                return candidate
-            }
-        }
-        return null
-    }
-
-    /**
-     * Conservative Arabic/Egyptian auto-correction:
-     * Only explicit high-confidence typos OR same-length adjacent letter transposition (length >= 4).
-     * Never deletes or appends letters, so valid Egyptian prefixes/suffixes (هعمله، شغالين، كلامك، ازيكو)
-     * are NEVER falsely overwritten!
-     */
-    private fun findConservativeArabicTypo(normInput: String): String? {
-        COMMON_AR_TYPOS[normInput]?.let { return it }
-        if (normInput.length < 4) return null
-        for (entry in NORMALIZED_AR_DICT) {
-            if (entry.norm.length == normInput.length && isSingleAdjacentTransposition(normInput, entry.norm)) {
-                return entry.display
-            }
-        }
-        return null
-    }
-
-    private fun isSingleAdjacentTransposition(a: String, b: String): Boolean {
-        if (a.length != b.length) return false
-        var firstDiff = -1
-        var i = 0
-        while (i < a.length) {
-            if (a[i] != b[i]) {
-                if (firstDiff != -1) return false
-                if (i + 1 >= a.length || a[i] != b[i + 1] || a[i + 1] != b[i]) {
-                    return false
-                }
-                firstDiff = i
-                i += 2
-                continue
-            }
-            i++
-        }
-        return firstDiff != -1
-    }
-
     private data class ArEntry(val display: String, val norm: String)
 
     companion object {
+        // Strictly unambiguous English contractions & typos ONLY
         private val COMMON_EN_TYPOS = mapOf(
             "teh" to "the", "hte" to "the", "adn" to "and", "taht" to "that",
             "wiht" to "with", "waht" to "what", "thsi" to "this",
@@ -357,28 +327,25 @@ class SuggestionEngine(private val db: ClipDatabase?) {
             "doesnt" to "doesn't", "isnt" to "isn't", "wasnt" to "wasn't",
             "havent" to "haven't", "couldnt" to "couldn't", "wouldnt" to "wouldn't",
             "shouldnt" to "shouldn't", "recieve" to "receive", "definately" to "definitely",
-            "seperate" to "separate", "becuase" to "because", "freind" to "friend"
+            "seperate" to "separate", "becuase" to "because", "freind" to "friend",
+            "thier" to "their", "occured" to "occurred", "untill" to "until"
         )
 
-        // Normalized keys for unambiguous common Arabic/Egyptian keyboard typos
+        // Strictly unambiguous impossible-word Arabic typos ONLY (never real words!)
         private val COMMON_AR_TYPOS = mapOf(
             "اللسام" to "السلام",
             "السالم" to "السلام",
             "عشلن" to "عشان",
-            "عشن" to "عشان",
             "علشن" to "علشان",
             "مكمن" to "ممكن",
             "ممنك" to "ممكن",
             "النهرده" to "النهارده",
             "الحمدالله" to "الحمدلله",
             "انشاءالله" to "إن شاء الله",
-            "تمان" to "تمام",
             "شركا" to "شكراً",
             "اكدي" to "أكيد",
-            "معلشي" to "معلش",
             "دوقتي" to "دلوقتي",
             "دلوقيت" to "دلوقتي",
-            "مفش" to "مفيش",
             "حبييب" to "حبيبي"
         )
 
@@ -396,7 +363,11 @@ class SuggestionEngine(private val db: ClipDatabase?) {
             "thank", "please", "sorry", "okay", "sure", "great", "awesome", "today", "tomorrow", "tonight",
             "morning", "evening", "night", "love", "happy", "send", "call", "message", "email", "phone",
             "address", "home", "office", "meeting", "project", "update", "ready", "done", "working", "waiting",
-            "keyboard", "clipboard", "android", "download", "share", "copy", "paste", "search", "settings", "password"
+            "keyboard", "clipboard", "android", "download", "share", "copy", "paste", "search", "settings", "password",
+            "where", "really", "actually", "maybe", "always", "never", "still", "already", "before", "between",
+            "around", "through", "something", "nothing", "everything", "everyone", "someone", "anyone", "please", "welcome",
+            "brother", "friend", "family", "money", "price", "order", "number", "account", "video", "photo",
+            "link", "whatsapp", "instagram", "youtube", "telegram", "facebook", "google", "play", "store", "version"
         )
         private val COMMON_EN_SET = COMMON_EN.toHashSet()
 
@@ -418,58 +389,100 @@ class SuggestionEngine(private val db: ClipDatabase?) {
             "i'm" to listOf("on", "here", "good")
         )
 
+        /**
+         * Comprehensive Egyptian Colloquial Arabic (عامية مصرية) + Modern Arabic everyday dictionary (~650+ words).
+         */
         private val COMMON_EGYPTIAN_AR = listOf(
             // التحيات والمجاملات المصرية
-            "إزيك", "عامل", "إيه", "عاملة", "أخبارك", "الحمدلله", "الحمد", "لله", "تمام", "بخير",
+            "إزيك", "إزيكم", "إزيكو", "عامل", "عاملة", "عاملين", "إيه", "أخبارك", "أخباركم", "الأخبار",
+            "الحمدلله", "الحمد", "لله", "تمام", "بخير", "كويس", "كويسة", "كويسين", "مبسوط", "مبسوطة",
             "السلام", "عليكم", "ورحمة", "الله", "وبركاته", "صباح", "الخير", "الفل", "الورد", "النور",
-            "مساء", "أهلاً", "نورت", "وحشتني", "وحشني", "حبيبي", "حبيبتي", "يا", "باشا", "صاحبي",
-            "كبير", "معلم", "غالي", "فندم", "تسلم", "تسلملي", "إيدك", "ربنا", "يخليك", "يبارك",
-            "فيك", "يكرمك", "يعينك", "يشفيك", "شكراً", "جزيلاً", "العفو", "عفواً", "ولا", "يهمك",
-            "معلش", "آسف", "حقك", "عليا", "مبروك", "ألف", "سلامة", "سلامتك", "بالتوفيق", "موفق",
-            "عقبال", "كل", "سنة", "وأنت", "طيب", "بخير", "رمضان", "كريم", "عيد", "سعيد",
+            "العسل", "الياسمين", "مساء", "أهلاً", "وسهلاً", "نورت", "نورتنا", "منور", "وحشتني", "وحشني",
+            "وحشتوني", "حبيبي", "حبيبتي", "يا", "باشا", "صاحبي", "أخويا", "ياخويا", "أختي", "كبير",
+            "معلم", "غالي", "فندم", "أستاذ", "دكتور", "مهندس", "تسلم", "تسلملي", "إيدك", "إيديك",
+            "ربنا", "يخليك", "يبارك", "فيك", "يكرمك", "يعينك", "يشفيك", "يرزقك", "يحفظك", "يوفقك",
+            "شكراً", "جزيلاً", "العفو", "عفواً", "ولا", "يهمك", "معلش", "آسف", "حقك", "عليا",
+            "مبروك", "ألف", "سلامة", "سلامتك", "بالتوفيق", "موفق", "عقبال", "كل", "سنة", "وأنت",
+            "طيب", "طيبة", "طيبين", "رمضان", "كريم", "عيد", "سعيد", "جمعة", "مباركة", "ماشاء",
+            "تبارك", "سبحان", "استغفر", "حسبي", "ونعم", "الوكيل", "توكلنا", "بسم", "الرحمن", "الرحيم",
 
-            // كلمات وأفعال العامية المصرية اليومية
-            "عايز", "عاوز", "عايزة", "محتاج", "محتاجة", "ممكن", "ينفع", "مينفعش", "لازم", "المفروض",
-            "مش", "مفيش", "مافيش", "عندي", "عندك", "عنده", "عندها", "عندنا", "معايا", "معاك",
-            "معاه", "معانا", "فيها", "فيه", "فاهم", "فاهمة", "عارف", "عارفة", "شايف", "حاسس",
-            "فاكر", "ناسي", "مستني", "مستنيك", "جاي", "جاية", "رايح", "نازل", "طالع", "قاعد",
-            "واقف", "شغال", "شغالة", "فاضي", "مشغول", "تعبان", "نايم", "صاحي", "موجود", "مخلص",
-            "خلصت", "بخلص", "هخلص", "عملت", "بعمل", "هعمل", "روحت", "بروح", "هروح", "جيت",
-            "جبت", "هجيب", "بعت", "بعتلك", "هبعت", "هبعتلك", "كلمت", "كلمتك", "هكلمك", "كلمني",
-            "شوف", "شوفت", "هشوف", "قول", "قولت", "قولي", "قولتلك", "هقولك", "استنى", "استني",
-            "تعالى", "تعالي", "روح", "هات", "خد", "سيب", "ابعت", "ابعتلي", "اتصل", "رن",
-            "افتح", "اقفل", "امسح", "انسخ", "ابعته", "نزّل", "ثبّت", "جرّب", "بجرب", "هجرب",
-            "بحاول", "حاول", "ظبط", "مظبوط", "هظبط", "ظبطت", "اتظبط", "بشوف", "بكتب", "بقرأ",
-            "بدور", "لقيت", "ملقتش", "قدرت", "مقدرتش", "نسيت", "فهمت", "مفهمتش", "عرفت", "معرفتش",
-            "وصلت", "هوصل", "قريب", "بعيد", "بدري", "متأخر", "لسه", "خلاص", "أخيراً",
+            // أفعال العامية المصرية بكل تصريفاتها (بـ / هـ / مـ)
+            "عايز", "عاوز", "عايزة", "عايزين", "عاوزين", "محتاج", "محتاجة", "محتاجين", "ممكن", "ينفع",
+            "مينفعش", "لازم", "المفروض", "مش", "مفيش", "مافيش", "عندي", "عندك", "عنده", "عندها",
+            "عندنا", "عندكم", "معايا", "معاك", "معاه", "معاها", "معانا", "معاكم", "فيها", "فيه",
+            "فاهم", "فاهمة", "فاهمين", "عارف", "عارفة", "عارفين", "شايف", "شايفة", "حاسس", "حاسة",
+            "فاكر", "فاكرة", "ناسي", "ناسية", "مستني", "مستنيك", "مستنيين", "جاي", "جاية", "جايين",
+            "رايح", "رايحة", "رايحين", "نازل", "نازلة", "طالع", "طالعة", "قاعد", "قاعدة", "قاعدين",
+            "واقف", "واقفة", "شغال", "شغالة", "شغالين", "فاضي", "فاضية", "مشغول", "مشغولة", "تعبان",
+            "تعبانة", "نايم", "نايمة", "صاحي", "صاحية", "موجود", "موجودة", "مخلص", "مخلصة", "متأخر",
+            "خلصت", "خلصنا", "بخلص", "هخلص", "يخلص", "عملت", "عملنا", "عملته", "بعمل", "هعمل",
+            "هعمله", "تعمل", "يعمل", "نعمل", "روحت", "بروح", "هروح", "نروح", "تروح", "يروح",
+            "جيت", "جينا", "هاجي", "تيجي", "يجي", "جبت", "جبتلك", "هجيب", "تجيب", "يجيب",
+            "بعت", "بعتلك", "بعته", "هبعت", "هبعتلك", "ابعت", "ابعتلي", "ابعته", "يبعت", "نبعت",
+            "كلمت", "كلمتك", "كلمني", "هكلمك", "هكلمه", "اكلمك", "نتكلم", "بتكلم", "بيتكلم", "اتكلم",
+            "شوف", "شوفي", "شوفت", "شوفته", "هشوف", "بشوف", "نشوف", "تشوف", "يشوف", "اشوف",
+            "قول", "قولي", "قولت", "قولتلك", "قولتله", "هقولك", "بقولك", "تقول", "يقول", "نقول",
+            "استنى", "استني", "استناني", "تعالى", "تعالي", "تعالوا", "روح", "روحي", "هات", "هاتي",
+            "خد", "خدي", "خدت", "هاخد", "سيب", "سيبه", "سيبك", "اتصل", "اتصلت", "رن", "رنيت",
+            "افتح", "فتحت", "اقفل", "قفلت", "امسح", "مسحت", "انسخ", "نسخت", "نزّل", "نزلت",
+            "ثبّت", "ثبت", "جرّب", "جربت", "بجرب", "هجرب", "بحاول", "حاول", "حاولت", "ظبط",
+            "مظبوط", "مظبوطة", "هظبط", "ظبطت", "اتظبط", "بكتب", "كتبت", "هكتب", "بقرأ", "قرأت",
+            "بدور", "دورت", "لقيت", "ملقتش", "قدرت", "مقدرتش", "هقدر", "تقدر", "نقدر", "نسيت",
+            "فهمت", "مفهمتش", "عرفت", "معرفتش", "هعرف", "وصلت", "وصلنا", "هوصل", "توصل", "يوصل",
+            "سألت", "بسأل", "هسأل", "أسألك", "دفعت", "هدفع", "اشتريت", "هشتري", "بعت", "أكلت",
+            "هاكل", "شربت", "هشرب", "نمت", "هنام", "صحيت", "هصحى", "خرجت", "هخرج", "رجعت",
+            "هرجع", "استلمت", "هستلم", "حجزت", "هحجز", "بعتذر", "اتأخرت", "متزعلش", "متقلقش", "ماتقلقش",
 
-            // الروابط والظروف والتعبيرات المصرية
-            "عشان", "علشان", "بس", "يعني", "طب", "طيب", "ماشي", "حاضر", "أوكي", "يلا",
-            "بينا", "دلوقتي", "النهارده", "بكرة", "امبارح", "أول", "تاني", "بعدين", "قبل", "بعد",
-            "شوية", "ثانية", "دقيقة", "ساعة", "يوم", "أسبوع", "شهر", "كتير", "قوي", "اوي",
-            "جداً", "خالص", "فعلاً", "بجد", "والله", "بصراحة", "أكيد", "طبعاً", "صح", "غلط",
-            "كده", "زي", "إزاي", "ليه", "فين", "إمتى", "مين", "كام", "بكام", "كمان",
-            "برضو", "برضه", "أصلاً", "عموماً", "المهم", "بص", "بصي", "اسمع", "تخيل", "تصدق",
-            "حصل", "بيحصل", "هيحصل", "مشكلة", "موضوع", "حاجة", "حاجات", "كله", "كلها", "شغل",
-            "البيت", "الشارع", "المشوار", "الجامعة", "الكلية", "الشركة", "المكتب", "المحل", "الطلب", "أوردر",
-            "الموبايل", "التليفون", "النت", "الواي فاي", "الفلوس", "حساب", "سعر", "عنوان", "رقم", "لوكيشن",
-            "واتساب", "تليجرام", "انستا", "فيسبوك", "يوتيوب", "تيك توك", "فيديو", "صورة", "سكرين", "لينك",
-            "رابط", "رسالة", "مكالمة", "فويس", "كيبورد", "الحافظة", "تحديث", "نسخة", "تطبيق", "برنامج",
+            // الروابط والظروف والتعبيرات اليومية المصرية
+            "عشان", "علشان", "بس", "يعني", "طب", "طيب", "ماشي", "حاضر", "أوكي", "أوك",
+            "يلا", "بينا", "دلوقتي", "النهارده", "بكرة", "امبارح", "أول", "تاني", "بعدين", "قبل",
+            "بعد", "شوية", "ثانية", "دقيقة", "دقايق", "ساعة", "ساعات", "يوم", "أيام", "أسبوع",
+            "شهر", "سنة", "سنين", "كتير", "قوي", "اوي", "جداً", "خالص", "فعلاً", "بجد",
+            "والله", "العظيم", "بصراحة", "أكيد", "طبعاً", "صح", "غلط", "كده", "كدا", "زي",
+            "إزاي", "ليه", "فين", "إمتى", "مين", "كام", "بكام", "كمان", "برضو", "برضه",
+            "أصلاً", "عموماً", "المهم", "بص", "بصي", "اسمع", "تخيل", "تصدق", "حصل", "بيحصل",
+            "هيحصل", "مشكلة", "مشاكل", "موضوع", "الموضوع", "حاجة", "حاجات", "كله", "كلها", "كلهم",
+            "لسه", "خلاص", "أخيراً", "تقريباً", "غالباً", "مبدئياً", "حرفياً", "بالظبط", "فعلياً", "عادي",
+            "طبيعي", "غريب", "عجيب", "صعب", "سهل", "بسيط", "بسيطة", "واضح", "واضحة", "مهم",
+            "مهمة", "ضروري", "مستعجل", "سريع", "بطيء", "خفيف", "تقيل", "قريب", "بعيد", "بدري",
+            "متأخر", "كبير", "كبيرة", "صغير", "صغيرة", "جديد", "جديدة", "قديم", "قديمة", "حلو",
+            "حلوة", "جميل", "جميلة", "رائع", "ممتاز", "جامد", "جامدة", "تحفة", "روعة", "فظيع",
+            "وحش", "وحشة", "غالي", "رخيص", "نضيف", "جاهز", "جاهزة", "جاهزين", "تم", "تماماً",
 
-            // كلمات عربية أساسية
-            "في", "من", "على", "إلى", "عن", "مع", "هذا", "هذه", "ذلك", "التي",
-            "الذي", "كان", "يكون", "لا", "ما", "نعم", "أنا", "أنت", "إحنا", "هم",
-            "هو", "هي", "إن", "شاء", "لو", "سمحت", "تحت", "أمرك", "إذنك", "تفضل",
-            "ممتاز", "رائع", "جميل", "حلو", "حلوة", "جامد", "جامدة", "تحفة", "روعة", "مفيش",
-            "جديد", "قديم", "كبير", "صغير", "سريع", "بطيء", "خفيف", "تقيل", "جاهز", "تم",
-            "إرسال", "بحث", "إعدادات", "مشاركة", "تصدير", "استيراد", "حفظ", "مسح", "تعديل", "إضافة"
+            // الحياة اليومية، الشغل، التكنولوجيا، المواصلات، الفلوس
+            "شغل", "الشغل", "البيت", "الشارع", "المشوار", "الطريق", "العربية", "أوبر", "مترو", "موقف",
+            "الجامعة", "الكلية", "المدرسة", "الامتحان", "المذاكرة", "المحاضرة", "الدرس", "الكورس", "الشركة", "المكتب",
+            "المحل", "العيادة", "المستشفى", "الصيدلية", "السوبرماركت", "المطعم", "الكافيه", "القهوة", "الشاي", "الأكل",
+            "الغدا", "العشا", "الفطار", "مية", "عصير", "الطلب", "أوردر", "دليفري", "شحن", "الشحن",
+            "الموبايل", "التليفون", "الشاحن", "البطارية", "النت", "الواي فاي", "الباقة", "الشبكة", "الراوتر", "اللابتوب",
+            "الكمبيوتر", "الشاشة", "السماعة", "المايك", "الكاميرا", "الباسورد", "الحساب", "الأكونت", "الإيميل", "الرقم",
+            "الفلوس", "المرتب", "السعر", "التكلفة", "الخصم", "العرض", "الكارت", "الفيزا", "التحويل", "فودافون",
+            "كاش", "إنستاباي", "بنك", "البنك", "فاتورة", "إيصال", "عنوان", "العنوان", "لوكيشن", "المكان",
+            "واتساب", "تليجرام", "انستا", "انستجرام", "فيسبوك", "يوتيوب", "تيك توك", "تويتر", "جوجل", "بلاي",
+            "ستور", "فيديو", "فيديوهات", "ريلز", "ستوري", "بوست", "كومنت", "لايك", "شير", "فولو",
+            "صورة", "صور", "سكرين", "ملف", "لينك", "رابط", "رسالة", "رسايل", "مكالمة", "فويس",
+            "كيبورد", "الكيبورد", "الحافظة", "الكليببورد", "تحديث", "أبديت", "نسخة", "تطبيق", "برنامج", "ميزة",
+            "إعدادات", "الإعدادات", "مشاركة", "تصدير", "استيراد", "حفظ", "مسح", "تعديل", "إضافة", "بحث",
+            "إرسال", "مشروع", "المشروع", "تاسك", "ميتنج", "اجتماع", "عميل", "العميل", "مدير", "المدير",
+            "كود", "سيرفر", "موقع", "تطوير", "تصميم", "فكرة", "الفكرة", "خطة", "الخطة", "نتيجة",
+
+            // الأسرة والأشخاص والضمائر والكلمات العربية الأساسية
+            "ماما", "بابا", "أمي", "أبويا", "أخواتي", "عمي", "خالي", "تيتة", "جدو", "العيال",
+            "البيت", "الناس", "الشباب", "البنات", "الصحبة", "الصحاب", "زميلي", "صديقي", "جاري", "الراجل",
+            "في", "من", "على", "إلى", "عن", "مع", "عند", "بين", "تحت", "فوق",
+            "جوا", "برا", "قدام", "ورا", "جنب", "حوالين", "لحد", "غير", "بدون", "من غير",
+            "هذا", "هذه", "ذلك", "تلك", "التي", "الذي", "اللي", "ده", "دي", "دول",
+            "كان", "كانت", "كانوا", "يكون", "هيكون", "بقى", "بقت", "بقوا", "يبقى", "هيبقى",
+            "لا", "لأ", "ما", "نعم", "أيوة", "أيوه", "آه", "أنا", "أنت", "إنت",
+            "إنتي", "إحنا", "إنتو", "هم", "هما", "هو", "هي", "إن", "أن", "لو",
+            "لما", "وقت", "الوقت", "ساعة", "كلام", "كلامك", "كلمة", "الكلمة", "اسم", "اسمه",
+            "عالم", "علمت", "قبل", "قلب", "قلبي", "عين", "عيني", "إيد", "رأس", "وش",
+            "دماغ", "نفس", "نفسي", "نفسك", "بعض", "كلنا", "حد", "محدش", "كل واحد", "أي حد"
         )
 
         private val NORMALIZED_AR_DICT: List<ArEntry> = COMMON_EGYPTIAN_AR
             .distinct()
             .map { ArEntry(it, ClipDatabase.normalizeArabic(it)) }
-
-        private val NORMALIZED_AR_SET: Set<String> = NORMALIZED_AR_DICT.map { it.norm }.toHashSet()
 
         private val EGYPTIAN_AR_BIGRAMS: Map<String, List<String>> = mapOf(
             "السلام" to listOf("عليكم", "عليك"),
@@ -479,42 +492,77 @@ class SuggestionEngine(private val db: ClipDatabase?) {
             "صباح" to listOf("الخير", "الفل", "الورد"),
             "مساء" to listOf("الخير", "الفل", "النور"),
             "عامل" to listOf("إيه", "شغل", "حاجة"),
-            "عامله" to listOf("إيه", "أخبارك"),
+            "عامله" to listOf("إيه", "أخبارك", "النهارده"),
+            "عاملين" to listOf("إيه", "أخباركم", "النهارده"),
             "ازيك" to listOf("عامل", "يا", "أخبارك"),
+            "ازيكم" to listOf("عاملين", "أخباركم", "يا"),
+            "اخبارك" to listOf("إيه", "يا", "عامل"),
             "يا" to listOf("باشا", "حبيبي", "صاحبي"),
-            "ان" to listOf("شاء", "الوضع", "الموضوع"),
+            "ان" to listOf("شاء", "الموضوع", "شاء الله"),
             "شاء" to listOf("الله"),
             "الحمد" to listOf("لله"),
+            "الحمدلله" to listOf("تمام", "بخير", "يا"),
             "ربنا" to listOf("يخليك", "يبارك", "يكرمك"),
-            "يبارك" to listOf("فيك", "لك"),
+            "يبارك" to listOf("فيك", "لك", "يا"),
             "ولا" to listOf("يهمك", "حاجة", "إيه"),
             "مش" to listOf("عارف", "مشكلة", "قادر"),
             "مفيش" to listOf("مشكلة", "حاجة", "جديد"),
             "عايز" to listOf("أقولك", "إيه", "حاجة"),
             "عاوز" to listOf("أقولك", "إيه", "حاجة"),
+            "عايزه" to listOf("أقولك", "إيه", "حاجة"),
+            "محتاج" to listOf("حاجة", "مساعدة", "أكلمك"),
             "كل" to listOf("سنة", "حاجة", "يوم"),
-            "سنه" to listOf("وأنت", "جديدة"),
+            "سنه" to listOf("وأنت", "وأنتم", "جديدة"),
             "وانت" to listOf("طيب", "بخير", "كمان"),
-            "تحت" to listOf("أمرك"),
+            "تحت" to listOf("أمرك", "البيت", "الشغل"),
             "علي" to listOf("طول", "خير", "فكرة"),
             "بعد" to listOf("إذنك", "شوية", "كده"),
+            "قبل" to listOf("كده", "ما", "شوية"),
             "لو" to listOf("سمحت", "ممكن", "ينفع"),
             "في" to listOf("البيت", "الشغل", "إيه"),
+            "من" to listOf("غير", "شوية", "فضلك"),
             "الف" to listOf("مبروك", "سلامة", "شكر"),
             "تسلم" to listOf("إيدك", "يا", "حبيبي"),
-            "حقك" to listOf("عليا"),
+            "حقك" to listOf("عليا", "يا"),
             "بص" to listOf("يا", "كده", "دلوقتي"),
             "يلا" to listOf("بينا", "يا", "دلوقتي"),
             "تمام" to listOf("يا", "قوي", "جداً"),
             "شكرا" to listOf("جزيلاً", "يا", "قوي"),
             "ممكن" to listOf("تبعتلي", "سؤال", "نتكلم"),
             "هبعتلك" to listOf("دلوقتي", "اللينك", "الصورة"),
+            "ابعتلي" to listOf("الرقم", "اللينك", "العنوان"),
             "هكلمك" to listOf("دلوقتي", "بعدين", "لما"),
+            "كلمني" to listOf("لما", "دلوقتي", "على"),
             "انا" to listOf("جاي", "في", "عايز"),
             "احنا" to listOf("في", "لسه", "محتاجين"),
             "انت" to listOf("فين", "عامل", "فاضي"),
-            "لسه" to listOf("شوية", "مخلصتش", "بدري"),
-            "خلاص" to listOf("ماشي", "تمام", "يا")
+            "انتي" to listOf("فين", "عاملة", "فاضية"),
+            "لسه" to listOf("شوية", "بدري", "مخلصتش"),
+            "خلاص" to listOf("ماشي", "تمام", "يا"),
+            "ماشي" to listOf("يا", "تمام", "حاضر"),
+            "طيب" to listOf("ماشي", "يا", "تمام"),
+            "طب" to listOf("إيه", "تمام", "قولي"),
+            "عشان" to listOf("كده", "أنا", "نخلص"),
+            "والله" to listOf("العظيم", "يا", "بجد"),
+            "بجد" to listOf("والله", "تحفة", "حلو"),
+            "فودافون" to listOf("كاش"),
+            "سكرين" to listOf("شوت"),
+            "واي" to listOf("فاي"),
+            "تيك" to listOf("توك"),
+            "ماشاء" to listOf("الله"),
+            "سبحان" to listOf("الله"),
+            "استغفر" to listOf("الله"),
+            "بسم" to listOf("الله"),
+            "جمعه" to listOf("مباركة"),
+            "رمضان" to listOf("كريم"),
+            "عيد" to listOf("سعيد", "مبارك"),
+            "اهلا" to listOf("وسهلاً", "بيك", "يا"),
+            "معلش" to listOf("يا", "والله", "اتأخرت"),
+            "متقلقش" to listOf("خالص", "يا", "إن"),
+            "كويس" to listOf("قوي", "جداً", "الحمدلله"),
+            "حلو" to listOf("قوي", "جداً", "والله"),
+            "حلوه" to listOf("قوي", "جداً", "والله"),
+            "جامد" to listOf("قوي", "جداً", "والله")
         )
     }
 }

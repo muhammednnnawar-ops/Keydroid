@@ -127,19 +127,20 @@ class ClipClassifierAndLayoutsTest {
     fun appleStyleConservativeAutocorrectRejectionAndLearningWork() {
         val engine = SuggestionEngine(db = null)
 
-        // Valid Egyptian inflections & slang must NOT be falsely auto-corrected
-        for (validSlang in listOf("هعمله", "شغالين", "كلامك", "ياخويا", "ازيكو")) {
+        // Valid Egyptian inflections, slang, and real Arabic words that look like transpositions
+        // must NEVER be falsely auto-corrected!
+        for (validWord in listOf("هعمله", "شغالين", "كلامك", "ياخويا", "ازيكو", "عالم", "علمت", "قلب", "قبل")) {
             val res = engine.suggest(
-                currentWord = validSlang,
+                currentWord = validWord,
                 previousWord = "",
                 language = KeyboardPrefs.KeyboardLanguage.AR,
                 enablePredictive = true,
                 enableAutoCorrect = true
             )
-            assertTrue("Should not falsely autocorrect $validSlang", !res.centerIsAutoCorrect)
+            assertTrue("Should not falsely autocorrect $validWord", !res.centerIsAutoCorrect)
         }
 
-        // Clear typo IS auto-corrected initially ("مكمن" -> "ممكن")
+        // Clear unambiguous typo IS auto-corrected initially ("مكمن" -> "ممكن")
         val typoRes = engine.suggest(
             currentWord = "مكمن",
             previousWord = "",
@@ -180,5 +181,13 @@ class ClipClassifierAndLayoutsTest {
             enableAutoCorrect = true
         )
         assertEquals("ياخويا", nextLearned.center)
+    }
+
+    @Test
+    fun updateCheckerSemverComparisonWorks() {
+        assertTrue(com.muhammednawar.keydroid.data.UpdateChecker.isSemverNewer("1.0.5", "1.0.4"))
+        assertTrue(com.muhammednawar.keydroid.data.UpdateChecker.isSemverNewer("1.1.0", "1.0.9"))
+        assertTrue(!com.muhammednawar.keydroid.data.UpdateChecker.isSemverNewer("1.0.4", "1.0.4"))
+        assertTrue(!com.muhammednawar.keydroid.data.UpdateChecker.isSemverNewer("1.0.3", "1.0.4"))
     }
 }

@@ -27,6 +27,14 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Extract App Version
+        run: |
+          VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          VERSION_CODE=$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts)
+          echo "VERSION_NAME=$VERSION_NAME" >> $GITHUB_ENV
+          echo "VERSION_CODE=$VERSION_CODE" >> $GITHUB_ENV
+          echo "Building Keydroid v${VERSION_NAME} (versionCode=${VERSION_CODE})"
+
       - name: Decode Release Keystore (if configured in Secrets)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -64,13 +72,13 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: Keydroid (Latest Build)
+          name: Keydroid v${{ env.VERSION_NAME }} (${{ env.VERSION_CODE }})
           body: |
-            آخر نسخة جاهزة من **Keydroid**:
-            - `Keydroid.apk` للتثبيت المباشر والتجربة على الموبايل.
-            - `Keydroid.aab` للرفع مباشرة على Google Play Console.
+            الإصدار: **v${{ env.VERSION_NAME }}** (versionCode: ${{ env.VERSION_CODE }})
+            - `Keydroid.apk`: تحديث مباشر فوق النسخة السابقة بدون مسح الحافظة.
+            - `Keydroid.aab`: جاهز للرفع على Google Play Console.
 
-            تم البناء من Commit: `${{ github.sha }}`
+            Commit: `${{ github.sha }}`
           prerelease: false
           make_latest: true
           files: |

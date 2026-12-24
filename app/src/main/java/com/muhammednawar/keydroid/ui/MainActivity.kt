@@ -26,14 +26,17 @@ import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
+import com.muhammednawar.keydroid.BuildConfig
 import com.muhammednawar.keydroid.KeydroidApp
 import com.muhammednawar.keydroid.R
+import com.muhammednawar.keydroid.data.AppUpdateInfo
 import com.muhammednawar.keydroid.data.ClipCategory
 import com.muhammednawar.keydroid.data.ClipClassifier
 import com.muhammednawar.keydroid.data.ClipDatabase
 import com.muhammednawar.keydroid.data.ClipItem
 import com.muhammednawar.keydroid.data.ClipboardCaptureManager
 import com.muhammednawar.keydroid.data.KeyboardPrefs
+import com.muhammednawar.keydroid.data.UpdateChecker
 import com.muhammednawar.keydroid.databinding.ActivityMainBinding
 import com.muhammednawar.keydroid.export.ClipExporter
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +56,7 @@ class MainActivity : AppCompatActivity(), ClipboardCaptureManager.Listener {
     private var selectedCategory: ClipCategory = ClipCategory.ALL
     private var searchQuery: String = ""
     private var searchJob: Job? = null
+    private var latestUpdateInfo: AppUpdateInfo? = null
 
     private val loadedItems = ArrayList<ClipItem>()
     private var isLoadingPage = false
@@ -98,6 +102,7 @@ class MainActivity : AppCompatActivity(), ClipboardCaptureManager.Listener {
         }
 
         reloadAllClips()
+        checkForUpdates(userInitiated = false)
     }
 
     override fun onStart() {
@@ -829,6 +834,78 @@ class MainActivity : AppCompatActivity(), ClipboardCaptureManager.Listener {
             val imm = getSystemService(InputMethodManager::class.java)
             imm?.showInputMethodPicker()
         }
+
+        binding.tvAppVersion.text = "الإصدار الحالي: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
+        binding.btnCheckUpdate.setOnClickListener { checkForUpdates(userInitiated = true) }
+        binding.btnUpdateNow.setOnClickListener {
+            latestUpdateInfo?.let { showUpdateDialog(it) } ?: checkForUpdates(userInitiated = true)
+        }
+    }
+
+    private fun checkForUpdates(userInitiated: Boolean) {
+        if (userInitiated) {
+            binding.tvUpdateStatus.text = "جاري الفحص عن أحدث إصدار..."
+        }
+        lifecycleScope.launch {
+            val info = withContext(Dispatchers.IO) { UpdateChecker.checkLatestRelease() }
+            if (info == null) {
+                if (userInitiated) {
+                    binding.tvUpdateStatus.text = "تعذر الاتصال للتحقق من التحديثات"
+                    toast("تعذر الاتصال بالإنترنت للتحقق من التحديث")
+                } else {
+                    binding.tvUpdateStatus.text = "اضغط فحص للتحقق من وجود تحديث جديد"
+                }
+                return@launch
+            }
+
+            latestUpdateInfo = info
+            if (info.isUpdateAvailable) {
+                binding.bannerUpdate.visibility = View.VISIBLE
+                binding.tvUpdateBanner.text = "يتوفر تحديث جديد v${info.versionName} — تحديث مباشر بدون مسح الحافظة"
+                binding.tvUpdateStatus.text = "يتوفر إصدار أحدث: v${info.versionName}"
+                binding.tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ios_blue))
+                binding.btnCheckUpdate.text = "تحديث"
+                binding.btnCheckUpdate.setOnClickListener { showUpdateDialog(info) }
+                if (userInitiated) {
+                    showUpdateDialog(info)
+                }
+            } else {
+                binding.bannerUpdate.visibility = View.GONE
+                binding.tvUpdateStatus.text = "أنت تستخدم أحدث إصدار بالفعل ✓"
+                binding.tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ios_green))
+                if (userInitiated) {
+                    toast("لديك أحدث إصدار (v${BuildConfig.VERSION_NAME}) ✓")
+                }
+            }
+        }
+    }
+
+    private fun showUpdateDialog(info: AppUpdateInfo) {
+        val msg = buildString {
+            append("الإصدار الحالي: v${BuildConfig.VERSION_NAME}\n")
+            append("الإصدار الجديد: v${info.versionName}\n\n")
+            if (info.notes.isNotBlank()) {
+                append(info.notes)
+                append("\n\n")
+            }
+            append("سيتم التحديث مباشرة فوق النسخة الحالية بدون مسح أي عنصر من الحافظة.")
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("تحديث جديد متاح (v${info.versionName})")
+            .setMessage(msg)
+            .setPositiveButton("تحديث الآن") { _, _ ->
+                if (UpdateChecker.isInstalledFromPlayStore(this)) {
+                    openUrl("https://play.google.com/store/apps/details?id=$packageName")
+                } else {
+                    openUrl(info.downloadUrl)
+                }
+            }
+            .setNeutralButton("صفحة الإصدار") { _, _ ->
+                openUrl(info.releasePageUrl)
+            }
+            .setNegativeButton("لاحقاً", null)
+            .show()
     }
 
     private fun isKeydroidEnabled(): Boolean {

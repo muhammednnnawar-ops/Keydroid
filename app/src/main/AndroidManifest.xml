@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Normal permission for crisp iOS-style haptic key feedback only. No INTERNET permission = 100% offline privacy. -->
+    <!-- Haptic feedback + read-only in-app update check (no user data is ever sent) -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:name=".KeydroidApp"

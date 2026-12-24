@@ -57,6 +57,7 @@ class ClipDatabase private constructor(context: Context) :
         db.execSQL("CREATE INDEX idx_user_words_norm ON $TABLE_USER_WORDS ($COL_LANG, $COL_NORM_WORD)")
 
         createBigramsTable(db)
+        createRejectedTable(db)
 
         // Seed classic iOS default Text Replacements
         seedReplacement(db, "omw", "On my way!")
@@ -79,6 +80,18 @@ class ClipDatabase private constructor(context: Context) :
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_bigrams_lookup ON $TABLE_USER_BIGRAMS ($COL_LANG, $COL_PREV_WORD, $COL_FREQ DESC)")
     }
 
+    private fun createRejectedTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_REJECTED_WORDS (
+                $COL_NORM_WORD TEXT NOT NULL,
+                $COL_LANG TEXT NOT NULL,
+                PRIMARY KEY ($COL_NORM_WORD, $COL_LANG)
+            )
+            """.trimIndent()
+        )
+    }
+
     private fun seedReplacement(db: SQLiteDatabase, shortcut: String, phrase: String) {
         val cv = ContentValues().apply {
             put(COL_SHORTCUT, shortcut)
@@ -88,7 +101,7 @@ class ClipDatabase private constructor(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Non-destructive migration: preserves 100% of clips and text_replacements!
+        // Non-destructive migrations: NEVER touches clips or text_replacements!
         if (oldVersion < 2) {
             runCatching {
                 db.execSQL("ALTER TABLE $TABLE_USER_WORDS ADD COLUMN $COL_NORM_WORD TEXT NOT NULL DEFAULT ''")
@@ -96,7 +109,6 @@ class ClipDatabase private constructor(context: Context) :
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_user_words_norm ON $TABLE_USER_WORDS ($COL_LANG, $COL_NORM_WORD)")
             createBigramsTable(db)
 
-            // Backfill norm_word for any existing learned words
             db.query(TABLE_USER_WORDS, arrayOf(COL_WORD, COL_LANG), null, null, null, null, null).use { c ->
                 while (c.moveToNext()) {
                     val word = c.getString(0)
@@ -106,6 +118,9 @@ class ClipDatabase private constructor(context: Context) :
                     db.update(TABLE_USER_WORDS, cv, "$COL_WORD = ?", arrayOf(word))
                 }
             }
+        }
+        if (oldVersion < 3) {
+            createRejectedTable(db)
         }
     }
 
@@ -263,22 +278,6 @@ class ClipDatabase private constructor(context: Context) :
         return result
     }
 
-    fun getLatestClip(): ClipItem? {
-        val db = readableDatabase
-        db.query(
-            TABLE_CLIPS,
-            PROJECTION,
-            null,
-            null,
-            null,
-            null,
-            "$COL_UPDATED_AT DESC",
-            "1"
-        ).use { cursor ->
-            return if (cursor.moveToFirst()) cursor.toClipItem() else null
-        }
-    }
-
     fun forEachClip(category: ClipCategory, onItem: (ClipItem) -> Unit): Int {
         val db = readableDatabase
         val where = if (category == ClipCategory.ALL) null else "$COL_CATEGORY = ?"
@@ -319,13 +318,6 @@ class ClipDatabase private constructor(context: Context) :
         }
         counts[ClipCategory.ALL] = total
         return counts
-    }
-
-    fun getTotalCount(): Int {
-        val db = readableDatabase
-        db.rawQuery("SELECT COUNT(*) FROM $TABLE_CLIPS", null).use { cursor ->
-            return if (cursor.moveToFirst()) cursor.getInt(0) else 0
-        }
     }
 
     @Synchronized
@@ -442,7 +434,7 @@ class ClipDatabase private constructor(context: Context) :
         writableDatabase.delete(TABLE_REPLACEMENTS, "$COL_ID = ?", arrayOf(id.toString()))
     }
 
-    // ==================== PERSONAL WRITING LEARNING (UNIGRAMS + BIGRAMS) ====================
+    // ==================== PERSONAL LEARNING (API-26 SAFE, ZERO UPSERT SYNTAX ISSUES) ====================
 
     @Synchronized
     fun learnWord(word: String, lang: String, boost: Int = 1) {
@@ -451,15 +443,52 @@ class ClipDatabase private constructor(context: Context) :
         val stored = if (lang == "en") clean.lowercase(Locale.US) else clean
         val norm = normalizeForLookup(stored, lang)
         val delta = boost.coerceAtLeast(1)
-        writableDatabase.execSQL(
-            """
-            INSERT INTO $TABLE_USER_WORDS ($COL_WORD, $COL_NORM_WORD, $COL_LANG, $COL_FREQ)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT($COL_WORD) DO UPDATE SET
-                $COL_NORM_WORD = excluded.$COL_NORM_WORD,
-                $COL_FREQ = $COL_FREQ + ?
-            """.trimIndent(),
-            arrayOf(stored, norm, lang, delta, delta)
+        val db = writableDatabase
+
+        var currentFreq = -1
+        db.query(
+            TABLE_USER_WORDS,
+            arrayOf(COL_FREQ),
+            "$COL_WORD = ?",
+            arrayOf(stored),
+            null,
+            null,
+            null,
+            "1"
+        ).use { c ->
+            if (c.moveToFirst()) currentFreq = c.getInt(0)
+        }
+
+        if (currentFreq >= 0) {
+            val cv = ContentValues().apply {
+                put(COL_NORM_WORD, norm)
+                put(COL_FREQ, currentFreq + delta)
+            }
+            db.update(TABLE_USER_WORDS, cv, "$COL_WORD = ?", arrayOf(stored))
+        } else {
+            val cv = ContentValues().apply {
+                put(COL_WORD, stored)
+                put(COL_NORM_WORD, norm)
+                put(COL_LANG, lang)
+                put(COL_FREQ, delta)
+            }
+            db.insertWithOnConflict(TABLE_USER_WORDS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
+    @Synchronized
+    fun markWordRejectedFromAutocorrect(word: String, lang: String) {
+        val norm = normalizeForLookup(word, lang)
+        if (norm.isEmpty()) return
+        val cv = ContentValues().apply {
+            put(COL_NORM_WORD, norm)
+            put(COL_LANG, lang)
+        }
+        writableDatabase.insertWithOnConflict(
+            TABLE_REJECTED_WORDS,
+            null,
+            cv,
+            SQLiteDatabase.CONFLICT_IGNORE
         )
     }
 
@@ -468,7 +497,20 @@ class ClipDatabase private constructor(context: Context) :
         if (clean.isEmpty()) return false
         val stored = if (lang == "en") clean.lowercase(Locale.US) else clean
         val norm = normalizeForLookup(stored, lang)
-        readableDatabase.query(
+
+        val rejected = readableDatabase.query(
+            TABLE_REJECTED_WORDS,
+            arrayOf(COL_NORM_WORD),
+            "$COL_LANG = ? AND $COL_NORM_WORD = ?",
+            arrayOf(lang, norm),
+            null,
+            null,
+            null,
+            "1"
+        ).use { it.moveToFirst() }
+        if (rejected) return true
+
+        return readableDatabase.query(
             TABLE_USER_WORDS,
             arrayOf(COL_WORD),
             "$COL_LANG = ? AND ($COL_WORD = ? OR $COL_NORM_WORD = ?)",
@@ -477,7 +519,7 @@ class ClipDatabase private constructor(context: Context) :
             null,
             null,
             "1"
-        ).use { return it.moveToFirst() }
+        ).use { it.moveToFirst() }
     }
 
     @Synchronized
@@ -489,15 +531,38 @@ class ClipDatabase private constructor(context: Context) :
         val storedNext = if (lang == "en") nextClean.lowercase(Locale.US) else nextClean
         if (prevNorm.isEmpty()) return
 
-        writableDatabase.execSQL(
-            """
-            INSERT INTO $TABLE_USER_BIGRAMS ($COL_PREV_WORD, $COL_NEXT_WORD, $COL_LANG, $COL_FREQ)
-            VALUES (?, ?, ?, 1)
-            ON CONFLICT($COL_PREV_WORD, $COL_NEXT_WORD, $COL_LANG) DO UPDATE SET
-                $COL_FREQ = $COL_FREQ + 1
-            """.trimIndent(),
-            arrayOf(prevNorm, storedNext, lang)
-        )
+        val db = writableDatabase
+        var currentFreq = -1
+        db.query(
+            TABLE_USER_BIGRAMS,
+            arrayOf(COL_FREQ),
+            "$COL_PREV_WORD = ? AND $COL_NEXT_WORD = ? AND $COL_LANG = ?",
+            arrayOf(prevNorm, storedNext, lang),
+            null,
+            null,
+            null,
+            "1"
+        ).use { c ->
+            if (c.moveToFirst()) currentFreq = c.getInt(0)
+        }
+
+        if (currentFreq >= 0) {
+            val cv = ContentValues().apply { put(COL_FREQ, currentFreq + 1) }
+            db.update(
+                TABLE_USER_BIGRAMS,
+                cv,
+                "$COL_PREV_WORD = ? AND $COL_NEXT_WORD = ? AND $COL_LANG = ?",
+                arrayOf(prevNorm, storedNext, lang)
+            )
+        } else {
+            val cv = ContentValues().apply {
+                put(COL_PREV_WORD, prevNorm)
+                put(COL_NEXT_WORD, storedNext)
+                put(COL_LANG, lang)
+                put(COL_FREQ, 1)
+            }
+            db.insertWithOnConflict(TABLE_USER_BIGRAMS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
     }
 
     fun suggestUserWords(prefix: String, lang: String, limit: Int = 5): List<String> {
@@ -547,6 +612,7 @@ class ClipDatabase private constructor(context: Context) :
     fun resetLearnedWords() {
         writableDatabase.delete(TABLE_USER_WORDS, null, null)
         writableDatabase.delete(TABLE_USER_BIGRAMS, null, null)
+        writableDatabase.delete(TABLE_REJECTED_WORDS, null, null)
     }
 
     private fun Cursor.toClipItem(): ClipItem = ClipItem(
@@ -560,12 +626,13 @@ class ClipDatabase private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "keydroid.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
 
         private const val TABLE_CLIPS = "clips"
         private const val TABLE_REPLACEMENTS = "text_replacements"
         private const val TABLE_USER_WORDS = "user_words"
         private const val TABLE_USER_BIGRAMS = "user_bigrams"
+        private const val TABLE_REJECTED_WORDS = "rejected_words"
 
         private const val COL_ID = "id"
         private const val COL_CONTENT = "content"
@@ -605,11 +672,6 @@ class ClipDatabase private constructor(context: Context) :
             return normalizeArabic(trimmed)
         }
 
-        /**
-         * Normalizes Arabic text for forgiving Egyptian/colloquial matching:
-         * strips diacritics/tatweel, unifies Alef forms (أ إ آ ٱ -> ا),
-         * Taa Marbuta (ة -> ه), and Alef Maksura (ى -> ي).
-         */
         fun normalizeArabic(text: String): String {
             val sb = StringBuilder(text.length)
             for (ch in text) {
@@ -617,8 +679,8 @@ class ClipDatabase private constructor(context: Context) :
                     'أ', 'إ', 'آ', 'ٱ' -> sb.append('ا')
                     'ة' -> sb.append('ه')
                     'ى' -> sb.append('ي')
-                    '\u0640' -> Unit // Tatweel
-                    in '\u064B'..'\u0655', '\u0670' -> Unit // Diacritics
+                    '\u0640' -> Unit
+                    in '\u064B'..'\u0655', '\u0670' -> Unit
                     else -> sb.append(ch)
                 }
             }

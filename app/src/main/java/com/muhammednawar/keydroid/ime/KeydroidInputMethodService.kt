@@ -41,6 +41,15 @@ class KeydroidInputMethodService : InputMethodService(),
         EMOJI
     }
 
+    private data class PendingAutoCorrectUndo(
+        val originalWord: String,
+        val correctedWord: String,
+        val trailing: String,
+        val previousWord: String,
+        val language: KeyboardPrefs.KeyboardLanguage,
+        val timestampMs: Long = System.currentTimeMillis()
+    )
+
     private lateinit var prefs: KeyboardPrefs
     private lateinit var db: ClipDatabase
     private lateinit var clipboardCapture: ClipboardCaptureManager
@@ -53,7 +62,10 @@ class KeydroidInputMethodService : InputMethodService(),
 
     private var outerRoot: LinearLayout? = null
     private var sheetContainer: LinearLayout? = null
-    private var topBar: FrameLayout? = null
+    private var topBar: LinearLayout? = null
+    private var topClipButton: FrameLayout? = null
+    private var topClipIcon: ImageView? = null
+    private var topClipDot: View? = null
     private var suggestionSlotsContainer: LinearLayout? = null
     private var slotLeft: TextView? = null
     private var slotCenter: TextView? = null
@@ -64,16 +76,6 @@ class KeydroidInputMethodService : InputMethodService(),
     private var quickPasteText: TextView? = null
     private var quickPasteClose: TextView? = null
     private var panelContainer: FrameLayout? = null
-
-    // Clean repositioned Bottom Dock Bar (2 balanced buttons, clear of center Home gesture bar):
-    // Left (inset): Clipboard pill/icon  |  Right (inset): Mic / Settings
-    private var bottomDock: LinearLayout? = null
-    private var dockClipboardPill: LinearLayout? = null
-    private var dockClipboard: ImageView? = null
-    private var dockClipboardLabel: TextView? = null
-    private var dockClipDot: View? = null
-    private var dockMicPill: LinearLayout? = null
-    private var dockMic: ImageView? = null
 
     private var keyboardView: IosKeyboardView? = null
     private var clipboardPanel: ClipboardPanelView? = null
@@ -90,18 +92,13 @@ class KeydroidInputMethodService : InputMethodService(),
     private var actionKeyBlue: Boolean = false
     private var isPasswordField: Boolean = false
 
-    private data class PendingAutoCorrectUndo(
-        val originalWord: String,
-        val correctedWord: String,
-        val trailing: String,
-        val previousWord: String,
-        val language: KeyboardPrefs.KeyboardLanguage
-    )
-
     private var lastSpaceTapTime: Long = 0L
     private var currentSuggestion: SuggestionResult = SuggestionResult()
     private var hasUnreadClipBadge: Boolean = false
+
+    // Tracks both immediate Backspace undo AND multi-backspace manual retyping within 45s
     private var pendingUndo: PendingAutoCorrectUndo? = null
+    private var lastAutoCorrectionForRetype: PendingAutoCorrectUndo? = null
     private var lastObservedDictResetAt: Long = 0L
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -109,6 +106,7 @@ class KeydroidInputMethodService : InputMethodService(),
             lastObservedDictResetAt = prefs.dictionaryResetAt
             suggestionEngine.clearSessionCaches()
             pendingUndo = null
+            lastAutoCorrectionForRetype = null
         }
         language = prefs.activeLanguage
         refreshThemeAndLayout()
@@ -163,14 +161,64 @@ class KeydroidInputMethodService : InputMethodService(),
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
+            setPadding(0, 0, 0, (4 * dp).toInt())
         }
         sheetContainer = sheet
 
-        // ==================== Clean iOS 3-Slot QuickType Strip (44dp) ====================
-        val bar = FrameLayout(this).apply {
-            setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt())
+        // ==================== Top QuickType Strip + Sleek Minimalist Clipboard Icon (44dp) ====================
+        // No bottom dock, no Mic button — cleaner, taller screen space, zero accidental nav bar taps!
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((8 * dp).toInt(), (5 * dp).toInt(), (8 * dp).toInt(), (3 * dp).toInt())
         }
         topBar = bar
+
+        // Compact iOS Clipboard Icon Button (1-tap opens Cliproid Drawer, long-press opens Keydroid App)
+        val clipBtnWrap = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams((36 * dp).toInt(), (32 * dp).toInt()).apply {
+                marginEnd = (6 * dp).toInt()
+            }
+            setOnClickListener {
+                onKeyFeedback(true)
+                togglePanel(ActivePanel.CLIPBOARD)
+            }
+            setOnLongClickListener {
+                onKeyFeedback(true)
+                openCompanionApp()
+                true
+            }
+        }
+        topClipButton = clipBtnWrap
+
+        val clipIv = ImageView(this).apply {
+            setImageResource(R.drawable.ic_ios_clipboard)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding((7 * dp).toInt(), (6 * dp).toInt(), (7 * dp).toInt(), (6 * dp).toInt())
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        topClipIcon = clipIv
+
+        val clipDot = View(this).apply {
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams((7 * dp).toInt(), (7 * dp).toInt(), Gravity.TOP or Gravity.END).apply {
+                topMargin = (3 * dp).toInt()
+                marginEnd = (3 * dp).toInt()
+            }
+        }
+        topClipDot = clipDot
+
+        clipBtnWrap.addView(clipIv)
+        clipBtnWrap.addView(clipDot)
+        bar.addView(clipBtnWrap)
+
+        // Center area: 3-slot QuickType suggestions OR Quick-Paste Pill
+        val centerArea = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
 
         val slotsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -186,8 +234,8 @@ class KeydroidInputMethodService : InputMethodService(),
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
-            setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15.5f)
+            setPadding((6 * dp).toInt(), 0, (6 * dp).toInt(), 0)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
         }
 
@@ -199,10 +247,10 @@ class KeydroidInputMethodService : InputMethodService(),
         slotRight = sRight
 
         val d1 = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams((1 * dp).toInt().coerceAtLeast(1), (20 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams((1 * dp).toInt().coerceAtLeast(1), (18 * dp).toInt())
         }
         val d2 = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams((1 * dp).toInt().coerceAtLeast(1), (20 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams((1 * dp).toInt().coerceAtLeast(1), (18 * dp).toInt())
         }
         div1 = d1
         div2 = d2
@@ -218,7 +266,7 @@ class KeydroidInputMethodService : InputMethodService(),
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setPadding((14 * dp).toInt(), 0, (8 * dp).toInt(), 0)
+            setPadding((12 * dp).toInt(), 0, (6 * dp).toInt(), 0)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 (32 * dp).toInt(),
@@ -261,8 +309,9 @@ class KeydroidInputMethodService : InputMethodService(),
         qpRow.addView(qpText)
         qpRow.addView(qpClose)
 
-        bar.addView(slotsRow)
-        bar.addView(qpRow)
+        centerArea.addView(slotsRow)
+        centerArea.addView(qpRow)
+        bar.addView(centerArea)
 
         sheet.addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (44 * dp).toInt()))
 
@@ -314,97 +363,6 @@ class KeydroidInputMethodService : InputMethodService(),
         container.addView(emPanel, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
         sheet.addView(container, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-
-        // ==================== Repositioned Bottom Dock Bar (44dp) ====================
-        // Now that Globe (🌐) is right next to Spacebar on Row 4, the 2 remaining bottom buttons
-        // sit cleanly on Left (Clipboard pill) and Right (Mic/Settings pill), well clear of the center home bar!
-        val dock = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding((22 * dp).toInt(), (4 * dp).toInt(), (22 * dp).toInt(), (8 * dp).toInt())
-        }
-        bottomDock = dock
-
-        // Left button: Cliproid Clipboard pill
-        val clipPill = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding((12 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (32 * dp).toInt())
-            setOnClickListener {
-                onKeyFeedback(true)
-                togglePanel(ActivePanel.CLIPBOARD)
-            }
-            setOnLongClickListener {
-                onKeyFeedback(true)
-                openCompanionApp()
-                true
-            }
-        }
-        dockClipboardPill = clipPill
-
-        val clipIv = ImageView(this).apply {
-            setImageResource(R.drawable.ic_ios_clipboard)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            layoutParams = LinearLayout.LayoutParams((18 * dp).toInt(), (18 * dp).toInt())
-        }
-        dockClipboard = clipIv
-
-        val clipLbl = TextView(this).apply {
-            text = "الحافظة"
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setPadding((6 * dp).toInt(), 0, 0, 0)
-        }
-        dockClipboardLabel = clipLbl
-
-        val dot = View(this).apply {
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams((7 * dp).toInt(), (7 * dp).toInt()).apply {
-                marginStart = (6 * dp).toInt()
-            }
-        }
-        dockClipDot = dot
-
-        clipPill.addView(clipIv)
-        clipPill.addView(clipLbl)
-        clipPill.addView(dot)
-
-        val centerSpacer = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        }
-
-        // Right button: Mic / Settings pill
-        val micPill = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding((14 * dp).toInt(), (5 * dp).toInt(), (14 * dp).toInt(), (5 * dp).toInt())
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (32 * dp).toInt())
-            setOnClickListener {
-                onKeyFeedback(true)
-                triggerVoiceOrSettings()
-            }
-            setOnLongClickListener {
-                onKeyFeedback(true)
-                openCompanionApp()
-                true
-            }
-        }
-        dockMicPill = micPill
-
-        val micIv = ImageView(this).apply {
-            setImageResource(R.drawable.ic_ios_mic)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            layoutParams = LinearLayout.LayoutParams((19 * dp).toInt(), (19 * dp).toInt())
-        }
-        dockMic = micIv
-        micPill.addView(micIv)
-
-        dock.addView(clipPill)
-        dock.addView(centerSpacer)
-        dock.addView(micPill)
-
-        sheet.addView(dock, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (44 * dp).toInt()))
         outer.addView(sheet)
 
         refreshThemeAndLayout()
@@ -425,7 +383,6 @@ class KeydroidInputMethodService : InputMethodService(),
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
-        // Learn final word before user tapped app's Send button without pressing Space
         if (!isPasswordField) {
             val (prevWord, curWord) = getWordContextBeforeCursor()
             if (curWord.length >= 2) {
@@ -537,13 +494,7 @@ class KeydroidInputMethodService : InputMethodService(),
         div1?.setBackgroundColor(theme.divider)
         div2?.setBackgroundColor(theme.divider)
 
-        dockMicPill?.background = GradientDrawable().apply {
-            setColor(theme.funcKeyBg)
-            cornerRadius = 16f * dp
-        }
-        dockMic?.setColorFilter(theme.keyText)
-        dockClipboardLabel?.text = if (isAr) "الحافظة" else "Clipboard"
-        dockClipDot?.background = GradientDrawable().apply {
+        topClipDot?.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(theme.accentBlue)
         }
@@ -617,14 +568,12 @@ class KeydroidInputMethodService : InputMethodService(),
         val dp = resources.displayMetrics.density
         val isClipOpen = (activePanel == ActivePanel.CLIPBOARD)
 
-        dockClipboardPill?.background = GradientDrawable().apply {
+        topClipButton?.background = GradientDrawable().apply {
             setColor(if (isClipOpen) theme.accentBlue else theme.funcKeyBg)
-            cornerRadius = 16f * dp
+            cornerRadius = 10f * dp
         }
-        val clipTint = if (isClipOpen) theme.actionKeyText else theme.keyText
-        dockClipboard?.setColorFilter(clipTint)
-        dockClipboardLabel?.setTextColor(clipTint)
-        dockClipDot?.visibility = if (hasUnreadClipBadge && !isClipOpen) View.VISIBLE else View.GONE
+        topClipIcon?.setColorFilter(if (isClipOpen) theme.actionKeyText else theme.keyText)
+        topClipDot?.visibility = if (hasUnreadClipBadge && !isClipOpen) View.VISIBLE else View.GONE
 
         val currentWord = getCurrentWordBeforeCursor()
         val showQuickPaste = prefs.showQuickPasteBar &&
@@ -658,7 +607,6 @@ class KeydroidInputMethodService : InputMethodService(),
             !currentSuggestion.center.isNullOrEmpty() ||
             !currentSuggestion.right.isNullOrEmpty()
 
-        // Show starter words only when truly empty (no current word AND no next-word prediction!)
         val showStarters = currentWord.isEmpty() &&
             !hasPredictions &&
             page == KeyboardPage.LETTERS &&
@@ -715,7 +663,6 @@ class KeydroidInputMethodService : InputMethodService(),
         val ic = currentInputConnection ?: return
         var output = text
 
-        // Typing a new letter accepts any previous pending auto-correction
         val accepted = pendingUndo
         if (accepted != null && !(output.length == 1 && output[0] in ".?!,،؛؟")) {
             learnImmediateAndPersist(accepted.previousWord, accepted.correctedWord, accepted.language)
@@ -774,9 +721,7 @@ class KeydroidInputMethodService : InputMethodService(),
     override fun onBackspace() {
         val ic = currentInputConnection ?: return
 
-        // Apple iOS signature behavior:
-        // Pressing Backspace right after an auto-correction instantly REVERTS to the user's
-        // original word and permanently learns + whitelists it so it is never corrected again!
+        // Apple iOS instant Backspace revert + persistent rejection whitelist
         val undo = pendingUndo
         if (undo != null) {
             pendingUndo = null
@@ -786,6 +731,7 @@ class KeydroidInputMethodService : InputMethodService(),
                 ic.deleteSurroundingText(expected.length, 0)
                 ic.commitText(undo.originalWord, 1)
                 rejectAndPersist(undo.originalWord, undo.previousWord, undo.language)
+                lastAutoCorrectionForRetype = null
                 updateAutoCapitalization()
                 updateSuggestions()
                 return
@@ -809,6 +755,16 @@ class KeydroidInputMethodService : InputMethodService(),
 
     override fun onBackspaceWord() {
         pendingUndo = null
+        // If user word-deleted a recently auto-corrected word, reject that correction immediately!
+        val recent = lastAutoCorrectionForRetype
+        if (recent != null && (System.currentTimeMillis() - recent.timestampMs) <= 45_000L) {
+            val before = currentInputConnection?.getTextBeforeCursor(40, 0)?.toString().orEmpty().trimEnd()
+            if (before.endsWith(recent.correctedWord)) {
+                rejectAndPersist(recent.originalWord, recent.previousWord, recent.language)
+                lastAutoCorrectionForRetype = null
+            }
+        }
+
         val ic = currentInputConnection ?: return
         val before = ic.getTextBeforeCursor(40, 0)?.toString().orEmpty()
         if (before.isEmpty()) return
@@ -869,7 +825,6 @@ class KeydroidInputMethodService : InputMethodService(),
         val ic = currentInputConnection ?: return
         val now = System.currentTimeMillis()
 
-        // Confirm any prior pending undo when hitting another space
         pendingUndo?.let { prevUndo ->
             learnImmediateAndPersist(prevUndo.previousWord, prevUndo.correctedWord, prevUndo.language)
             pendingUndo = null
@@ -988,31 +943,8 @@ class KeydroidInputMethodService : InputMethodService(),
         if (originalWord.isEmpty() || originalWord.contains(' ')) return
         suggestionEngine.rejectAutoCorrectionAndLearn(originalWord, prevWord, lang)
         learnExecutor.execute {
-            runCatching { suggestionEngine.persistLearning(prevWord, originalWord, lang, boost = 5) }
+            runCatching { suggestionEngine.persistRejection(originalWord, prevWord, lang) }
         }
-    }
-
-    private fun triggerVoiceOrSettings() {
-        val imm = getSystemService(InputMethodManager::class.java)
-        if (imm != null) {
-            for (imi in imm.enabledInputMethodList) {
-                for (i in 0 until imi.subtypeCount) {
-                    val subtype = imi.getSubtypeAt(i)
-                    if (subtype.mode.equals("voice", ignoreCase = true)) {
-                        val switched = runCatching {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                                switchInputMethod(imi.id, subtype)
-                            } else {
-                                switchInputMethod(imi.id)
-                            }
-                            true
-                        }.getOrDefault(false)
-                        if (switched) return
-                    }
-                }
-            }
-        }
-        openCompanionApp()
     }
 
     private fun tryCommitReplacementOrAutocorrect(
@@ -1027,7 +959,8 @@ class KeydroidInputMethodService : InputMethodService(),
         if (replacement != null) {
             ic.deleteSurroundingText(word.length, 0)
             ic.commitText(replacement, 1)
-            pendingUndo = PendingAutoCorrectUndo(word, replacement, trailing, prevWord, language)
+            val undo = PendingAutoCorrectUndo(word, replacement, trailing, prevWord, language)
+            pendingUndo = undo
             return replacement
         }
 
@@ -1035,7 +968,9 @@ class KeydroidInputMethodService : InputMethodService(),
             val fix = currentSuggestion.center!!
             ic.deleteSurroundingText(word.length, 0)
             ic.commitText(fix, 1)
-            pendingUndo = PendingAutoCorrectUndo(word, fix, trailing, prevWord, language)
+            val undo = PendingAutoCorrectUndo(word, fix, trailing, prevWord, language)
+            pendingUndo = undo
+            lastAutoCorrectionForRetype = undo
             return fix
         }
         return null
@@ -1063,8 +998,8 @@ class KeydroidInputMethodService : InputMethodService(),
         ic.commitText("$slotText ", 1)
         if (!isPasswordField) {
             if (isQuotedLiteral) {
-                // Tapping the quoted left slot ("word") explicitly teaches & whitelists your exact word!
                 rejectAndPersist(slotText, prevWord, language)
+                lastAutoCorrectionForRetype = null
             } else {
                 learnImmediateAndPersist(prevWord, slotText, language)
             }
@@ -1111,30 +1046,22 @@ class KeydroidInputMethodService : InputMethodService(),
         return before.substring(i + 1)
     }
 
-    /**
-     * Returns Pair(previousWord, currentWord).
-     * - While typing "عامل اي" -> Pair("عامل", "اي")
-     * - Right after Space "عامل " -> Pair("عامل", "")
-     * - After newline/sentence punctuation -> Pair("", "")
-     */
     private fun getWordContextBeforeCursor(): Pair<String, String> {
         val before = currentInputConnection?.getTextBeforeCursor(64, 0)?.toString().orEmpty()
         if (before.isEmpty()) return "" to ""
 
-        var endCur = before.length
+        val endCur = before.length
         var startCur = endCur
         while (startCur > 0 && isWordChar(before[startCur - 1])) {
             startCur--
         }
         val curWord = before.substring(startCur, endCur)
 
-        // Walk back over horizontal spaces only (do NOT cross newlines or sentence-ending punctuation)
         var endPrev = startCur
         while (endPrev > 0 && before[endPrev - 1] == ' ') {
             endPrev--
         }
         if (endPrev == startCur && curWord.isNotEmpty()) {
-            // Character right before currentWord wasn't space (e.g. punctuation or start)
             return "" to curWord
         }
         var startPrev = endPrev
@@ -1152,6 +1079,22 @@ class KeydroidInputMethodService : InputMethodService(),
             return
         }
         val (prevWord, currentWord) = getWordContextBeforeCursor()
+
+        // If the user manually deleted an auto-corrected word (with any number of backspaces)
+        // and retyped their exact original word within 45s, PERMANENTLY reject that auto-correction immediately!
+        val recent = lastAutoCorrectionForRetype
+        if (recent != null && currentWord.isNotEmpty() &&
+            recent.language == language &&
+            (System.currentTimeMillis() - recent.timestampMs) <= 45_000L
+        ) {
+            val normCur = ClipDatabase.normalizeForLookup(currentWord, language.id)
+            val normOrig = ClipDatabase.normalizeForLookup(recent.originalWord, language.id)
+            if (normCur == normOrig) {
+                rejectAndPersist(currentWord, prevWord, language)
+                lastAutoCorrectionForRetype = null
+            }
+        }
+
         currentSuggestion = suggestionEngine.suggest(
             currentWord = currentWord,
             previousWord = prevWord,
